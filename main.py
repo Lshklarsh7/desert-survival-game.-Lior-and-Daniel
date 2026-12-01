@@ -509,11 +509,21 @@ def lobby_code(ip, port):
     return text[:4] + "-" + text[4:]
 
 
+def read_code(text):
+    """What a typed lobby code means: ("online", room, relay) for a 6-letter online code, or ("direct", ip, port)
+    for an 8-letter same-network code. (Forgiving about dashes, spaces, case, O/0 and I/L/1.)"""
+    clean = text.upper().replace("-", "").replace(" ", "").replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(clean) == 6 and all(ch in CODE_ALPHABET for ch in clean[:5]) and clean[5].isdigit() \
+            and int(clean[5]) < len(RELAY_BROKERS):
+        return "online", clean[:5], int(clean[5])
+    return ("direct",) + parse_code(clean)
+
+
 def parse_code(text):
-    """The address and port inside a lobby code (forgiving about dashes, spaces, case, O/0 and I/L/1)."""
+    """The address and port inside a same-network lobby code."""
     clean = text.upper().replace("-", "").replace(" ", "").replace("O", "0").replace("I", "1").replace("L", "1")
     if len(clean) != 8 or any(ch not in CODE_ALPHABET for ch in clean):
-        raise ValueError("a lobby code has 8 letters and numbers, like 4K2M-9QXA")
+        raise ValueError("an online code looks like K7Q-M21, a same-network code like 4K2M-9QXA")
     number = 0
     for ch in clean:
         number = number * 32 + CODE_ALPHABET.index(ch)
@@ -649,6 +659,159 @@ class Net:
                     sock.close()
                 except OSError:
                     pass
+
+
+RELAY_BROKERS = ("broker.hivemq.com", "broker.emqx.io", "test.mosquitto.org")   # free public MQTT relays
+RELAY_TOPIC = "sandbound/v1/%s/%s"   # room, direction ("h2g" host to guest / "g2h" guest to host)
+RELAY_TIMEOUT = 12.0                 # seconds without a word from your partner before they count as gone
+
+
+def online_code(room, broker):
+    return room[:3] + "-" + room[3:] + str(broker)
+
+
+class Relay:
+    """Online co-op through a free public MQTT relay: both games connect out to it, so no shared network, VPN or
+    port forwarding is needed. A tiny MQTT 3.1.1 client (connect, subscribe, publish, ping) - nothing to install.
+    Same interface as Net: host / join / send / poll / close, alive and error."""
+
+    def __init__(self):
+        self.sock = None
+        self.alive = False               # heard from your partner (and not gone quiet since)
+        self.ready = False               # connected to the relay
+        self.error = None
+        self.code = None                 # (host) the online code, once connected
+        self.inbox = queue.Queue()
+        self.lock = threading.Lock()
+        self.out_topic = self.in_topic = ""
+        self.heard = 0.0
+        self.pinged = 0.0
+        self.hello = 0.0
+        self.guest = False
+
+    def host(self):
+        room = "".join(random.choice(CODE_ALPHABET) for _ in range(5))
+        self.out_topic, self.in_topic = RELAY_TOPIC % (room, "h2g"), RELAY_TOPIC % (room, "g2h")
+        threading.Thread(target=self._open, args=(range(len(RELAY_BROKERS)), room), daemon=True).start()
+
+    def join(self, room, broker):
+        self.guest = True
+        self.out_topic, self.in_topic = RELAY_TOPIC % (room, "g2h"), RELAY_TOPIC % (room, "h2g")
+        threading.Thread(target=self._open, args=([broker], room), daemon=True).start()
+
+    def _open(self, brokers, room):
+        for index in brokers:
+            try:
+                address = socket.getaddrinfo(RELAY_BROKERS[index], 1883, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+                sock = socket.create_connection(address, timeout=8)     # (IPv4: skips slow IPv6 attempts)
+                client = ("sandbound-" + "".join(random.choice("0123456789abcdef") for _ in range(12))).encode()
+                body = b"\x00\x04MQTT\x04\x02\x00\x3c" + len(client).to_bytes(2, "big") + client
+                sock.sendall(b"\x10" + self._length(len(body)) + body)
+                if sock.recv(4)[:1] != b"\x20":
+                    raise OSError("the relay refused the connection")
+                topic = self.in_topic.encode()
+                body = b"\x00\x01" + len(topic).to_bytes(2, "big") + topic + b"\x00"
+                sock.sendall(b"\x82" + self._length(len(body)) + body)
+                sock.settimeout(None)
+            except OSError:
+                continue
+            self.sock = sock
+            self.code = online_code(room, index)
+            self.ready = True
+            self.pinged = time.time()
+            threading.Thread(target=self._read, daemon=True).start()
+            return
+        self.error = "couldn't reach the online relay - check your internet connection"
+
+    @staticmethod
+    def _length(n):
+        out = b""
+        while True:
+            byte, n = n % 128, n // 128
+            out += bytes([byte | (0x80 if n else 0)])
+            if not n:
+                return out
+
+    def _recv_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise OSError("closed")
+            data += chunk
+        return data
+
+    def _read(self):
+        try:
+            while True:
+                kind = self._recv_exact(1)[0] >> 4
+                length, shift = 0, 0
+                while True:
+                    byte = self._recv_exact(1)[0]
+                    length += (byte & 0x7F) << shift
+                    shift += 7
+                    if not byte & 0x80:
+                        break
+                body = self._recv_exact(length) if length else b""
+                if kind == 3:                                    # PUBLISH: a message from your partner
+                    topic_len = int.from_bytes(body[:2], "big")
+                    message = json.loads(body[2 + topic_len:])
+                    self.heard = time.time()
+                    self.alive = True
+                    self.inbox.put(message)
+        except (OSError, ValueError):
+            pass
+        self.ready = False
+        if self.alive:
+            self.alive = False
+            self.inbox.put({"t": "bye"})
+        elif not self.error:
+            self.error = "lost the connection to the online relay"
+
+    def _publish(self, payload):
+        topic = self.out_topic.encode()
+        body = len(topic).to_bytes(2, "big") + topic + payload
+        with self.lock:
+            try:
+                self.sock.sendall(b"\x30" + self._length(len(body)) + body)
+            except OSError:
+                self.ready = False
+
+    def send(self, message):
+        if self.ready:
+            self._publish(json.dumps(message, separators=(",", ":")).encode())
+
+    def poll(self):
+        now = time.time()
+        if self.ready and now - self.pinged > 20:              # keep the relay connection open
+            self.pinged = now
+            with self.lock:
+                try:
+                    self.sock.sendall(b"\xc0\x00")
+                except OSError:
+                    self.ready = False
+        if self.guest and self.ready and not self.alive and now - self.hello > 1.0:
+            self.hello = now                                     # knock until the host answers
+            self.send({"t": "hello"})
+        if self.alive and now - self.heard > RELAY_TIMEOUT:      # your partner went quiet: gone
+            self.alive = False
+            self.inbox.put({"t": "bye"})
+        messages = []
+        while True:
+            try:
+                messages.append(self.inbox.get_nowait())
+            except queue.Empty:
+                return messages
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.send({"t": "bye"})
+                self.sock.sendall(b"\xe0\x00")                   # DISCONNECT
+                self.sock.close()
+            except OSError:
+                pass
+        self.ready = self.alive = False
 
 
 def quiet_entities():
@@ -7155,6 +7318,9 @@ class Game(Entity):
         # two-player co-op (see the "co-op" section): the connection and what we know of your partner
         self.net = None                          # a Net while connected (or waiting in the lobby)
         self.net_role = None                     # "host" (runs the creatures) or "guest" (sees the host's)
+        self.lan = self.relay = None             # (host, in the lobby) waiting on this network and online
+        self.lan_codes = ""
+        self.shown_code = None
         self.lobby_mode = None                   # "host" / "join" while the lobby card is open
         self.net_clock = 0.0
         self.partner = None                      # your partner's latest state: x, y, z, yaw, ride, land, safe
@@ -7770,16 +7936,24 @@ class Game(Entity):
     # The guest builds the same desert from the host's seed, shows the host's creatures where the host says they
     # are, and sends its hits to the host. Each of you keeps your own health, gear, chests and pickups.
     def host_lobby(self):
+        """Wait for a partner two ways at once: through the online relay (from anywhere) and directly on this
+        network (faster, if you share one). Whichever they come in by is used."""
         self.cancel_lobby()
-        self.net, self.net_role, self.lobby_mode = Net(), "host", "host"
-        port = self.net.host()
-        if port is None:
-            self.lobby_text("Couldn't open a network port on this computer.", "")
-            return
-        codes = ["%s     (%s)" % (lobby_code(ip, port), network_label(ip)) for ip in local_addresses()[:4]]
-        self.lobby_text("Give your partner the code for the network you share:",
-                        "\n".join(codes) or "(no network found)",
-                        "Waiting for your partner to join...\n(If Windows asks, allow Python through the firewall.)")
+        self.net_role, self.lobby_mode = "host", "host"
+        self.lan, self.relay = Net(), Relay()
+        self.relay.host()
+        port = self.lan.host()
+        self.lan_codes = "" if port is None else "\n".join(
+            "same network:  %s   (%s)" % (lobby_code(ip, port), network_label(ip)) for ip in local_addresses()[:2])
+        self.show_host_codes()
+
+    def show_host_codes(self):
+        relay = self.relay
+        online = ("ONLINE CODE:  %s" % relay.code if relay.code else
+                  "(no online code: %s)" % relay.error if relay.error else "getting an online code...")
+        self.lobby_text("Give your partner this code - it works from anywhere:", online,
+                        self.lan_codes + "\n\nWaiting for your partner to join...")
+        self.shown_code = relay.code or relay.error
 
     def join_lobby(self):
         self.cancel_lobby()
@@ -7788,21 +7962,24 @@ class Game(Entity):
 
     def try_join(self):
         try:
-            ip, port = parse_code(self.hud.lobby_field.text)
+            how, where, which = read_code(self.hud.lobby_field.text)
         except ValueError as err:
             self.lobby_text("Type the lobby code your partner gave you:", "", "That code doesn't look right - %s."
                             % err, typing=True)
             return
         if self.net is not None:
             self.net.close()
-        self.net, self.net_role = Net(), "guest"
-        self.net.join(ip, port)
+        self.net, self.net_role = (Relay() if how == "online" else Net()), "guest"
+        self.net.join(where, which)
         self.lobby_text("Connecting to your partner...", "", "", typing=True)
 
     def cancel_lobby(self):
-        if self.net is not None and self.state == "title":
-            self.net.close()
+        if self.state == "title":
+            for link in (self.net, self.lan, self.relay):
+                if link is not None:
+                    link.close()
             self.net, self.net_role = None, None
+        self.lan = self.relay = None
         self.lobby_mode = None
         self.hud.show_lobby(False)
 
@@ -7814,13 +7991,24 @@ class Game(Entity):
 
     def lobby_tick(self):
         """The lobby card is open: wait for the connection, then both of you set out."""
+        if self.net_role == "host" and self.relay is not None:
+            if (self.relay.code or self.relay.error) != self.shown_code:     # the online code just arrived
+                self.show_host_codes()
+            self.relay.poll()
+            joined = self.relay if self.relay.alive else self.lan if self.lan.alive else None
+            if joined is None:
+                return
+            for link in (self.lan, self.relay):                # whichever way they came in is the one we keep
+                if link is not joined:
+                    link.close()
+            self.net, self.lan, self.relay = joined, None, None
         net = self.net
         if net is None:
             return
         if net.error and not net.alive:
             self.lobby_text("Couldn't connect: %s." % net.error, "",
-                            "Check the code, that the host is waiting in the lobby, and that you're on the same "
-                            "network or VPN.", typing=True)
+                            "Check the code and that your partner is waiting in the lobby (HOST CO-OP).",
+                            typing=True)
             net.error = None
             return
         if self.net_role == "host" and net.alive:
