@@ -94,7 +94,8 @@ from panda3d.core import (SamplerState, TransparencyAttrib, ColorBlendAttrib, Wi
                           NodePath, DepthOffsetAttrib, GeomVertexArrayFormat,
                           GeomVertexFormat, GeomVertexData, GeomTriangles, Geom, GeomNode, InternalName)
 from panda3d.core import Texture as PandaTexture                         # noqa: E402
-from direct.showbase import ShowBaseGlobal                                # noqa: E402
+# noinspection PyPackageRequirements
+from direct.showbase import ShowBaseGlobal    # noqa: E402  ("direct" is part of panda3d, in requirements.txt)
 
 LANCZOS = Image.Resampling.LANCZOS
 BICUBIC = Image.Resampling.BICUBIC
@@ -517,7 +518,8 @@ def read_code(text):
     if len(clean) == 6 and all(ch in CODE_ALPHABET for ch in clean[:5]) and clean[5].isdigit() \
             and int(clean[5]) < len(RELAY_BROKERS):
         return "online", clean[:5], int(clean[5])
-    return ("direct",) + parse_code(clean)
+    ip, port = parse_code(clean)
+    return "direct", ip, port
 
 
 def parse_code(text):
@@ -1541,10 +1543,10 @@ def title_logo_image():
     img.alpha_composite(sun)
     dunes = Image.new("RGBA", (w, h), (0, 0, 0, 0))      # dune silhouettes in front of the sun
     dd = ImageDraw.Draw(dunes)
-    for layer, (base, amp, col) in enumerate(((410, 40, (120, 52, 26, 255)), (450, 34, (82, 34, 18, 255)))):
+    for tier, (base, amp, col) in enumerate(((410, 40, (120, 52, 26, 255)), (450, 34, (82, 34, 18, 255)))):
         pts = [(0, h)]
         for x in range(0, w + 1, 10):
-            pts.append((x, base + amp * math.sin(x / (150 + layer * 60) + layer * 2) - 25 * math.sin(x / 61)))
+            pts.append((x, base + amp * math.sin(x / (150 + tier * 60) + tier * 2) - 25 * math.sin(x / 61)))
         pts.append((w, h))
         dd.polygon(pts, fill=col)
     mask = Image.new("L", (w, h), 0)
@@ -1586,7 +1588,6 @@ def journal_image(w, h, title):
     img.paste(leather, (20, 20), lmask)
     draw = ImageDraw.Draw(img)
     for k in range(0, 2 * (w + h), 26):                  # stitching round the cover
-        x, y = 40, 40
         span_w, span_h = w - 80, h - 80
         d = k % (2 * (span_w + span_h))
         if d < span_w:
@@ -2915,7 +2916,7 @@ CUBE = _unit_cube()
 
 def vertex_colour(col):
     """A vertex colour as a plain (r, g, b, a) tuple - cheap to make, and all that bake_mesh needs."""
-    return (col[0], col[1], col[2], col[3] if len(col) > 3 else 1.0)
+    return col[0], col[1], col[2], col[3] if len(col) > 3 else 1.0
 
 
 def cylinder_mesh(res=10, r0=0.5, r1=0.5, h=1.0, caps=True):
@@ -3022,9 +3023,10 @@ class MeshBuilder:
 # every baked mesh keeps its position, normal, colour (rgba) and texture coordinate in four separate arrays,
 # so each can be packed straight from its list in one fast step
 _VERTEX_FORMAT = GeomVertexFormat()
-for _name, _size, _kind in ((InternalName.getVertex(), 3, Geom.C_point), (InternalName.getNormal(), 3, Geom.C_normal),
-                            (InternalName.getColor(), 4, Geom.C_color),
-                            (InternalName.getTexcoord(), 2, Geom.C_texcoord)):
+_COLUMNS = (("getVertex", 3, Geom.C_point), ("getNormal", 3, Geom.C_normal), ("getColor", 4, Geom.C_color),
+            ("getTexcoord", 2, Geom.C_texcoord))
+for _getter, _size, _kind in _COLUMNS:
+    _name = getattr(InternalName, _getter)()     # (Panda's standard column names: vertex, normal, color, texcoord)
     _array = GeomVertexArrayFormat()
     _array.addColumn(_name, _size, Geom.NT_float32, _kind)
     _VERTEX_FORMAT.addArray(_array)
@@ -3688,13 +3690,22 @@ class World:
             chunk.attached = False
         self.attached = []
 
-    def mine(self, mb, wood, chunk, index, mx, mz, turns):
+    def mine(self, mb, wood, chunk, mx, mz, turns):
         """A surface cave cut into a red mesa: a timbered mine tunnel with rails, lanterns and a minecart, opening
         into a chamber with a deep mineshaft - and a wooden headframe over a second shaft beside the entrance."""
-        g = self.terrain_height(mx, mz)
-        s = Placer(self, mb, mx, mz, g, turns)
+        s = Placer(self, mb, mx, mz, self.terrain_height(mx, mz), turns)
+        self._mine_mesa(s)
+        self._mine_tunnel(s, chunk, wood)
+        self._mine_shaft(s, wood, turns)
+        self._headframe(s, wood, turns)
+
+    MINE_TIMBER, MINE_IRON = (0.44, 0.29, 0.16), (0.30, 0.28, 0.27)
+
+    @staticmethod
+    def _mine_mesa(s):
+        """The red mesa the mine is dug into, hollowed out by the tunnel and the chamber."""
         red, dark, pale = (0.70, 0.34, 0.21), (0.52, 0.25, 0.16), (0.88, 0.60, 0.40)
-        timber, iron, soil = (0.44, 0.29, 0.16), (0.30, 0.28, 0.27), (0.36, 0.22, 0.15)
+        soil = (0.36, 0.22, 0.15)
         top = 8.0
         # the mesa, hollowed out by the tunnel (x -2..2, z -14..10) and the chamber (x -6..6, z 10..20)
         s.box(-12, 0, -14, -2, top, 10, red)
@@ -3714,8 +3725,11 @@ class World:
                 s.box(side * 2, y0, -14.08, side * 12, y0 + 0.6, -14, dark, solid=False)
         s.box(-2, 0, -14, 2, 0.1, 10, soil, solid=False)                            # trodden dirt floors
         s.box(-6, 0, 10, 6, 0.1, 20, soil, solid=False)
-        # timber sets holding up the tunnel roof, with a lantern every third one
-        for k in range(9):
+
+    def _mine_tunnel(self, s, chunk, wood):
+        """Timber sets and lanterns along the tunnel, rails on sleepers, and a heavy portal with a sign."""
+        timber, iron = self.MINE_TIMBER, self.MINE_IRON
+        for k in range(9):                       # timber sets holding up the roof, a lantern every third one
             z = -13.0 + k * 2.75
             for side in (-1, 1):
                 s.box(side * 1.85 - 0.11, 0.1, z - 0.11, side * 1.85 + 0.11, 3.3, z + 0.11, timber, False, wood)
@@ -3734,7 +3748,10 @@ class World:
             s.box(side * 2.0 - 0.2, 0, -14.4, side * 2.0 + 0.2, 3.8, -13.9, timber, True, wood)
         s.box(-2.6, 3.4, -14.5, 2.6, 4.0, -13.9, timber, False, wood)
         s.box(-1.2, 4.1, -14.46, 1.2, 4.7, -14.32, (0.58, 0.42, 0.26), False, wood)
-        # a minecart heaped with ore at the end of the rails
+
+    def _mine_shaft(self, s, wood, turns):
+        """A minecart heaped with ore at the end of the rails, and the mineshaft in the chamber."""
+        timber, iron = self.MINE_TIMBER, self.MINE_IRON
         s.box(-0.7, 0.45, 14.2, 0.7, 1.3, 15.8, (0.46, 0.25, 0.14), True, wood)
         s.box(-0.62, 1.12, 14.28, 0.62, 1.32, 15.72, (0.1, 0.08, 0.07), False, wood)
         s.ball(0, 1.32, 15.0, (1.1, 0.4, 1.3), (0.42, 0.36, 0.36), wood)
@@ -3756,7 +3773,10 @@ class World:
             s.box(side - 0.07, 1.0, 14.9, side + 0.07, 2.3, 15.1, timber, False, wood)
         wood.tube(s.point(sx0 - 0.1, 2.15, 15.0), s.point(sx1 + 0.1, 2.15, 15.0), 0.12, 0.12, timber, 8)
         wood.tube(s.point(3.6, 2.05, 15.0), s.point(3.6, 0.0, 15.0), 0.02, 0.02, (0.7, 0.62, 0.45), 4)   # rope
-        # outside: a wooden headframe tower over a second shaft, its big wheel at the top
+
+    def _headframe(self, s, wood, turns):
+        """Outside: a wooden headframe tower over a second shaft, its big wheel at the top."""
+        timber, iron = self.MINE_TIMBER, self.MINE_IRON
         hx, hz = 8.0, -20.0
         s.box(hx - 1.1, 0.03, hz - 1.1, hx + 1.1, 0.05, hz + 1.1, (0.01, 0.01, 0.01), False, wood)
         posts = []
@@ -3908,10 +3928,21 @@ class World:
         """The Great Market: a huge pillared hall dug under the badlands. A stairway leads down from a hole in
         the rock plaza; inside, lantern-lit stalls with bright awnings, traders, shoppers and a fountain."""
         g = self.raw_height(mx, mz)                       # the ground level before the pit was dug
+        s = Placer(self, rock, mx, mz, g, turns)
+        self._market_shell(s, wood, props, chunk)
+        self._market_pillars(s, rock, chunk)
+        self._market_fountain(s, props, chunk)
+        self._market_stalls(s, wood, props, chunk, g)
+
+    MARKET_STONE, MARKET_DARK = (0.66, 0.36, 0.24), (0.42, 0.24, 0.16)
+    AWNINGS = ((0.78, 0.16, 0.12), (0.16, 0.36, 0.70), (0.92, 0.70, 0.16), (0.20, 0.55, 0.35),
+               (0.50, 0.22, 0.55), (0.90, 0.45, 0.15))
+
+    def _market_shell(self, s, wood, props, chunk):
+        """The hall itself: tiled floor, walls, the rock roof with its stairwell, the arch and the banners."""
         half, depth = MARKET_HALF, MARKET_DEPTH
         reach = half + 6.0
-        s = Placer(self, rock, mx, mz, g, turns)
-        stone, dark, tile = (0.66, 0.36, 0.24), (0.42, 0.24, 0.16), (0.70, 0.55, 0.40)
+        stone, dark, tile = self.MARKET_STONE, self.MARKET_DARK, (0.70, 0.55, 0.40)
         s.box(-half, -depth - 0.3, -half, half, -depth + 0.05, half, tile, False)           # tiled floor
         for k in range(0, int(half * 2) // 4):                                               # darker tile bands
             lz = -half + 2 + k * 4
@@ -3934,12 +3965,14 @@ class World:
         s.box(hole_x0 + 0.5, 3.8, -half - 0.75, hole_x1 - 0.5, 4.9, -half - 0.65, (0.75, 0.16, 0.12), False, props)
         for x in (hole_x0 - 0.4, hole_x1 + 0.4):
             self.torch(chunk, s.point(x, 4.2, -half - 1.0), 2.0)
-        awnings = ((0.78, 0.16, 0.12), (0.16, 0.36, 0.70), (0.92, 0.70, 0.16), (0.20, 0.55, 0.35),
-                   (0.50, 0.22, 0.55), (0.90, 0.45, 0.15))
         for k, (lx, lz) in enumerate(((-reach + 1, -reach + 1), (reach - 1, -reach + 1), (-reach + 1, reach - 1),
                                       (reach - 1, reach - 1))):                              # banners on the roof
             s.box(lx - 0.15, 0.3, lz - 0.15, lx + 0.15, 9.0, lz + 0.15, dark, True, wood)
-            s.box(lx + 0.15, 6.0, lz - 0.05, lx + 2.6, 8.8, lz + 0.05, awnings[k], False, props)
+            s.box(lx + 0.15, 6.0, lz - 0.05, lx + 2.6, 8.8, lz + 0.05, self.AWNINGS[k], False, props)
+
+    def _market_pillars(self, s, rock, chunk):
+        """Six great pillars holding up the roof, each with lanterns."""
+        depth, stone, dark = MARKET_DEPTH, self.MARKET_STONE, self.MARKET_DARK
         self.market_blocks = []                       # (x, z, radius): what strolling shoppers walk round
         for lx in (-11.0, 0.0, 11.0):                                                        # pillars
             for lz in (-6.0, 6.0):
@@ -3949,8 +3982,11 @@ class World:
                 s.box(lx - 1.0, -2.0, lz - 1.0, lx + 1.0, -1.2, lz + 1.0, dark, False)       # capitals
                 for side in (-1, 1):
                     self.torch(chunk, s.point(lx + side * 0.9, -depth + 3.4, lz), 1.6)
-        # the fountain in the middle (you can drink from it)
-        centre = s.point(0, -depth, 0)
+
+    def _market_fountain(self, s, props, chunk):
+        """The fountain in the middle (you can drink from it), with spots round it where shoppers stop to chat."""
+        stone = self.MARKET_STONE
+        centre = s.point(0, -MARKET_DEPTH, 0)
         props.cylinder(centre, 2.9, 0.7, stone, 20)
         props.cylinder((centre[0], centre[1] + 0.7, centre[2]), 0.35, 1.6, stone, 10)
         props.cylinder((centre[0], centre[1] + 2.3, centre[2]), 0.9, 0.25, stone, 14)
@@ -3968,7 +4004,10 @@ class World:
             a = k / 6 * 2 * math.pi
             x, z = centre[0] + math.cos(a) * 4.4, centre[2] + math.sin(a) * 4.4
             self.market_rest.append((x, z, math.degrees(math.atan2(centre[0] - x, centre[2] - z))))
-        # stalls round the walls: their fronts face into the hall
+
+    def _market_stalls(self, s, wood, props, chunk, g):
+        """Eight stalls round the walls, their fronts facing into the hall - one of them a food stall."""
+        half, depth, awnings = MARKET_HALF, MARKET_DEPTH, self.AWNINGS
         self.market_traders, self.market_shoppers = [], []
         spots = ((-14.0, half - 4.0), (0.0, half - 4.0), (14.0, half - 4.0), (half - 4.0, -6.0), (half - 4.0, 8.0),
                  (-half + 4.0, -6.0), (-half + 4.0, 8.0), (8.0, -half + 6.0))
@@ -3979,20 +4018,7 @@ class World:
                         key=lambda p: math.hypot(p.point(0, 0, -5)[0] - ox, p.point(0, 0, -5)[2] - oz))
             self.stall(stall, props, chunk, awnings[k % len(awnings)], k)
             if k == 3:                                             # a food stall: a stew pot over a fire beside it
-                fire = stall.point(3.3, 0.05, -0.4)
-                self.campfire(chunk, fire, 0.4)
-                for k in range(6):                                 # a ring of hearth stones
-                    a = k / 6 * 2 * math.pi
-                    props.ball((fire[0] + math.cos(a) * 0.55, fire[1] + 0.08, fire[2] + math.sin(a) * 0.55),
-                               (0.22, 0.16, 0.22), (0.35, 0.3, 0.28))
-                props.cylinder((fire[0], fire[1] + 0.75, fire[2]), 0.42, 0.45, (0.18, 0.16, 0.15), 10, r1=0.36)
-                props.cylinder((fire[0], fire[1] + 1.18, fire[2]), 0.37, 0.03, (0.55, 0.42, 0.25), 10)   # stew
-                for side in (-1, 1):
-                    leg = stall.point(3.3 + side * 0.7, 0, -0.4)
-                    top = stall.point(3.3, 1.7, -0.4)
-                    props.tube(leg, top, 0.04, 0.04, (0.2, 0.18, 0.16), 4)
-                self.market_smoke = (fire[0], fire[1] + 1.25, fire[2])
-                self.market_blocks.append((fire[0], fire[2], 1.0))
+                self.stew_pot(stall, props, chunk)
             tx, _, tz = stall.point(0, 0, 0.7)
             fx, _, fz = stall.point(0, 0, -3)
             self.market_traders.append((tx, tz, math.degrees(math.atan2(fx - tx, fz - tz))))   # its trader
@@ -4000,6 +4026,23 @@ class World:
                 cx, _, cz = stall.point(side * 1.1, 0, -2.4)
                 bx, _, bz = stall.point(side * 1.1, 0, 0)
                 self.market_shoppers.append((cx, cz, math.degrees(math.atan2(bx - cx, bz - cz))))
+
+    def stew_pot(self, stall, props, chunk):
+        """Beside the food stall: a stew pot on a tripod over a small fire in a ring of hearth stones."""
+        fire = stall.point(3.3, 0.05, -0.4)
+        self.campfire(chunk, fire, 0.4)
+        for n in range(6):
+            a = n / 6 * 2 * math.pi
+            props.ball((fire[0] + math.cos(a) * 0.55, fire[1] + 0.08, fire[2] + math.sin(a) * 0.55),
+                       (0.22, 0.16, 0.22), (0.35, 0.3, 0.28))
+        props.cylinder((fire[0], fire[1] + 0.75, fire[2]), 0.42, 0.45, (0.18, 0.16, 0.15), 10, r1=0.36)
+        props.cylinder((fire[0], fire[1] + 1.18, fire[2]), 0.37, 0.03, (0.55, 0.42, 0.25), 10)   # stew
+        for side in (-1, 1):
+            leg = stall.point(3.3 + side * 0.7, 0, -0.4)
+            top = stall.point(3.3, 1.7, -0.4)
+            props.tube(leg, top, 0.04, 0.04, (0.2, 0.18, 0.16), 4)
+        self.market_smoke = (fire[0], fire[1] + 1.25, fire[2])
+        self.market_blocks.append((fire[0], fire[2], 1.0))
 
     def stall(self, s, props, chunk, cloth, seed):
         """A market stall (front towards local -z): a counter of goods under a bright awning."""
@@ -4085,9 +4128,9 @@ class World:
                 continue
             self.scatter(props, rock, rnd, x, z)
             yield
-        for index, (mx, mz, turns) in enumerate(self.mines):
+        for mx, mz, turns in self.mines:
             if self.chunk_key(mx, mz) == key:
-                self.mine(rock, props, chunk, index, mx, mz, turns)
+                self.mine(rock, props, chunk, mx, mz, turns)
                 yield
         for sx, sz, height, radius, seed in self.spires:
             if self.chunk_key(sx, sz) == key:
@@ -5842,15 +5885,35 @@ class Humanoid(Enemy):
         self.humanoid = True
         self.boss = kind in BOSS_NAMES
         self.arms = []
+        self.gun = None
+        self.wheels = []
+        self.gallop = []                         # a ridden horse's legs (see animate_body)
+        self.bike_node = None
+        self.bike_kind = "bike"
         robe, wrap, skin = style["robe"], style["wrap"], style["skin"]
-        dark = mix(robe, (0, 0, 0), 0.35)
         ghoul = kind in ("ghoul", "pharaoh", "mummy")       # the walking dead: bandages, glowing eyes
         body = MeshBuilder()
-        cloth_hi = mix(robe, (1, 1, 1), 0.12)
+        self._torso(body, robe, skin, ghoul)
+        self._outfit(body, kind, robe, wrap, ghoul)
+        body.node(self)
+        self._eyes(ghoul)
+        self._limbs(kind, robe, wrap, skin, ghoul)
+        self._gear(kind, textures)
+        self.base_speed = self.speed
+        if kind in RIDERS:                       # a motorcycle (or, for an outlaw, a horse) under the rider
+            self.set_bike("horse" if kind == "outlaw" else "bike")
+            self.muzzle_flash = additive(glowing(quad_node(self, textures.glow, 0.6, (1, 0.8, 0.4, 1))))
+            self.muzzle_flash.setPos(0.15, 1.5, 0.96)
+            set_visible(self.muzzle_flash, False)
+
+    @staticmethod
+    def _torso(body, robe, skin, ghoul):
+        """Chest, robe and belt, and one smooth rounded head with a friendly stylized face (no sharp jaw or brow)."""
+        dark = mix(robe, (0, 0, 0), 0.35)
         shade = mix(skin, (0, 0, 0), 0.25)
         body.box((0, 1.33, 0), (0.46, 0.34, 0.25), robe)                       # broad chest
         body.box((0, 1.09, 0), (0.38, 0.2, 0.22), robe)                         # narrower waist
-        body.box((0, 1.33, 0.115), (0.3, 0.27, 0.03), cloth_hi)                 # tunic front panel
+        body.box((0, 1.33, 0.115), (0.3, 0.27, 0.03), mix(robe, (1, 1, 1), 0.12))   # tunic front panel
         body.box((0, 1.45, 0.125), (0.14, 0.05, 0.02), shade)                   # open collar
         for s in (-1, 1):
             body.ball((0.24 * s, 1.45, 0), (0.17, 0.14, 0.16), robe)            # rounded shoulders
@@ -5859,7 +5922,6 @@ class Humanoid(Enemy):
         body.box((0, 0.98, 0), (0.42, 0.08, 0.26), dark)                        # belt
         body.box((0, 0.98, 0.135), (0.08, 0.06, 0.02), (0.78, 0.62, 0.3))       # buckle
         body.tube((0, 1.48, 0), (0, 1.62, 0), 0.075, 0.07, skin, 8)            # neck
-        # one smooth, slightly rounded head - a friendly stylized face (see the eyes below), no sharp jaw or brow
         body.ball((0, 1.755, 0), (0.25, 0.28, 0.255), skin)                     # head
         body.ball((0, 1.7, 0.012), (0.21, 0.17, 0.22), skin)                    # soft cheeks and chin
         if not ghoul:
@@ -5871,6 +5933,9 @@ class Humanoid(Enemy):
                 body.ball((0.075 * s, 1.715, 0.108), (0.04, 0.025, 0.012), mix(skin, (0.85, 0.35, 0.3), 0.12))
         for s in (-1, 1):
             body.ball((0.128 * s, 1.76, 0), (0.04, 0.065, 0.045), skin)         # ears
+
+    def _outfit(self, body, kind, robe, wrap, ghoul):
+        """What each kind of person wears over the basic body: hats, scarves, bandoliers, bandages..."""
         if kind == "gunman":                                                     # a bandolier of rifle rounds
             body.slab((0.2, 1.47, 0.135), (-0.17, 1.03, 0.135), 0.07, 0.03, (0.32, 0.22, 0.12))
             for k in range(5):
@@ -5897,46 +5962,10 @@ class Humanoid(Enemy):
             body.cylinder((0, 1.86, 0), 0.3, 0.03, wrap, 14)                    # brim
             body.cylinder((0, 1.88, 0), 0.15, 0.15, wrap, 12, r1=0.13)          # crown
             body.box((0, 1.5, 0.11), (0.2, 0.06, 0.06), mix(robe, (1, 1, 1), 0.4))
-        elif kind == "trader":                       # the hat and apron of his trade, a moustache and a vest
-            look = TRADER_ROLES[self.role]
-            hat, shape = look["hat"], look["hat_shape"]
-            if shape == "chef":                                                  # a tall white chef's hat
-                body.cylinder((0, 1.86, 0), 0.16, 0.3, hat, 12, r1=0.14)
-                body.ball((0, 2.17, 0), (0.36, 0.16, 0.36), hat)
-            elif shape == "wide":                                                # a wide-brimmed hat
-                body.cylinder((0, 1.86, 0), 0.32, 0.03, hat, 14)
-                body.cylinder((0, 1.88, 0), 0.16, 0.17, hat, 12, r1=0.14)
-            elif shape == "turban":
-                body.ball((0, 1.9, 0), (0.33, 0.22, 0.33), hat)
-                body.ball((0, 1.88, 0.12), 0.05, (0.85, 0.65, 0.2))              # a brooch on the front
-            elif shape == "cone":                                                # a tall pointed hat
-                body.cylinder((0, 1.84, 0), 0.3, 0.03, hat, 14)
-                body.cylinder((0, 1.86, 0), 0.15, 0.42, hat, 12, r1=0.01)
-            elif shape == "cap":                                                 # a flat cap with a peak
-                body.ball((0, 1.9, 0), (0.28, 0.12, 0.28), hat)
-                body.box((0, 1.87, 0.15), (0.2, 0.02, 0.1), hat)
-            else:                                                                # a bowler
-                body.cylinder((0, 1.86, 0), 0.2, 0.03, hat, 12)
-                body.ball((0, 1.92, 0), (0.27, 0.18, 0.27), hat)
-            for s in (-1, 1):                                                    # a curled moustache
-                body.box((0.026 * s, 1.716, 0.118), (0.05, 0.016, 0.014), (0.22, 0.14, 0.09), rot=(0, 0, 14 * s))
-            for s in (-1, 1):
-                body.box((0.12 * s, 1.32, 0.13), (0.14, 0.34, 0.02), mix(look["robe"], (0, 0, 0), 0.45))   # vest
-            body.box((0, 0.85, 0.15), (0.34, 0.6, 0.02), look["apron"])        # apron
-        elif kind == "native":                       # buckskin with beadwork, long braided hair, a beaded headband
-            bead_a, bead_b = self.beads
-            hair = (0.06, 0.05, 0.05)
-            body.ball((0, 1.83, -0.02), (0.27, 0.2, 0.28), hair)                # hair over the crown
-            body.box((0, 1.74, -0.1), (0.25, 0.26, 0.08), hair)                 # ...falling at the back
-            body.cylinder((0, 1.82, 0), 0.135, 0.04, bead_a, 12)                # beaded headband
-            for s in (-1, 1):                                                    # two long braids
-                body.tube((0.12 * s, 1.68, 0.04), (0.14 * s, 1.2, 0.1), 0.03, 0.025, hair, 6)
-                body.ball((0.14 * s, 1.19, 0.1), 0.035, bead_b)                 # braid ties
-            for k in range(5):                                                   # beaded breastplate
-                body.box((0, 1.42 - k * 0.07, 0.132), (0.2 - k * 0.02, 0.03, 0.012), bead_a if k % 2 else bead_b)
-            for k in range(7):                                                   # fringe along the tunic hem
-                body.slab((-0.18 + k * 0.06, 0.52, 0.2), (-0.18 + k * 0.06, 0.36, 0.22), 0.025, 0.01,
-                          mix(robe, (0, 0, 0), 0.2))
+        elif kind == "trader":
+            self._trader_clothes(body)
+        elif kind == "native":
+            self._native_clothes(body, robe)
         else:
             body.ball((0, 1.86, -0.01), (0.33, 0.2, 0.33), wrap)               # turban
             body.box((0, 1.69, 0.12), (0.24, 0.12, 0.06), wrap)                # face scarf
@@ -5959,7 +5988,51 @@ class Humanoid(Enemy):
             for k in range(3):                                                  # loose trailing strips
                 body.slab((-0.12 + k * 0.12, 1.0 - k * 0.05, -0.13), (-0.1 + k * 0.12, 0.55 - k * 0.1, -0.2),
                           0.06, 0.012, wrap)
-        body.node(self)
+
+    def _trader_clothes(self, body):
+        """The hat and apron of his trade, a moustache and a vest."""
+        look = TRADER_ROLES[self.role]
+        hat, shape = look["hat"], look["hat_shape"]
+        if shape == "chef":                                                  # a tall white chef's hat
+            body.cylinder((0, 1.86, 0), 0.16, 0.3, hat, 12, r1=0.14)
+            body.ball((0, 2.17, 0), (0.36, 0.16, 0.36), hat)
+        elif shape == "wide":                                                # a wide-brimmed hat
+            body.cylinder((0, 1.86, 0), 0.32, 0.03, hat, 14)
+            body.cylinder((0, 1.88, 0), 0.16, 0.17, hat, 12, r1=0.14)
+        elif shape == "turban":
+            body.ball((0, 1.9, 0), (0.33, 0.22, 0.33), hat)
+            body.ball((0, 1.88, 0.12), 0.05, (0.85, 0.65, 0.2))              # a brooch on the front
+        elif shape == "cone":                                                # a tall pointed hat
+            body.cylinder((0, 1.84, 0), 0.3, 0.03, hat, 14)
+            body.cylinder((0, 1.86, 0), 0.15, 0.42, hat, 12, r1=0.01)
+        elif shape == "cap":                                                 # a flat cap with a peak
+            body.ball((0, 1.9, 0), (0.28, 0.12, 0.28), hat)
+            body.box((0, 1.87, 0.15), (0.2, 0.02, 0.1), hat)
+        else:                                                                # a bowler
+            body.cylinder((0, 1.86, 0), 0.2, 0.03, hat, 12)
+            body.ball((0, 1.92, 0), (0.27, 0.18, 0.27), hat)
+        for s in (-1, 1):                                                    # a curled moustache, and a vest
+            body.box((0.026 * s, 1.716, 0.118), (0.05, 0.016, 0.014), (0.22, 0.14, 0.09), rot=(0, 0, 14 * s))
+            body.box((0.12 * s, 1.32, 0.13), (0.14, 0.34, 0.02), mix(look["robe"], (0, 0, 0), 0.45))
+        body.box((0, 0.85, 0.15), (0.34, 0.6, 0.02), look["apron"])        # apron
+
+    def _native_clothes(self, body, robe):
+        """Buckskin with beadwork, long braided hair and a beaded headband."""
+        bead_a, bead_b = self.beads
+        hair = (0.06, 0.05, 0.05)
+        body.ball((0, 1.83, -0.02), (0.27, 0.2, 0.28), hair)                # hair over the crown
+        body.box((0, 1.74, -0.1), (0.25, 0.26, 0.08), hair)                 # ...falling at the back
+        body.cylinder((0, 1.82, 0), 0.135, 0.04, bead_a, 12)                # beaded headband
+        for s in (-1, 1):                                                    # two long braids
+            body.tube((0.12 * s, 1.68, 0.04), (0.14 * s, 1.2, 0.1), 0.03, 0.025, hair, 6)
+            body.ball((0.14 * s, 1.19, 0.1), 0.035, bead_b)                 # braid ties
+        for k in range(5):                                                   # beaded breastplate
+            body.box((0, 1.42 - k * 0.07, 0.132), (0.2 - k * 0.02, 0.03, 0.012), bead_a if k % 2 else bead_b)
+        for k in range(7):                                                   # fringe along the tunic hem
+            body.slab((-0.18 + k * 0.06, 0.52, 0.2), (-0.18 + k * 0.06, 0.36, 0.22), 0.025, 0.01,
+                      mix(robe, (0, 0, 0), 0.2))
+
+    def _eyes(self, ghoul):
         eyes = MeshBuilder()
         for s in (-1, 1):
             if ghoul:                                     # the dead keep their slit of green glow
@@ -5970,7 +6043,10 @@ class Humanoid(Enemy):
         eye_node = eyes.node(self)
         if ghoul:
             glowing(eye_node, fog=True)
-        pants = robe if ghoul else dark
+
+    def _limbs(self, kind, robe, wrap, skin, ghoul):
+        """Legs and arms on their own pivots (so they can walk and swing), with whatever is held in the hands."""
+        pants = robe if ghoul else mix(robe, (0, 0, 0), 0.35)
         boots = wrap if ghoul else (0.26, 0.17, 0.1)
         for s in (-1, 1):
             hip = self.attachNewNode("hip")
@@ -5991,29 +6067,34 @@ class Humanoid(Enemy):
             arm.ball((0, -0.3, 0), 0.072, robe)                                         # elbow
             arm.tube((0, -0.3, 0), (0, -0.55, 0.05), 0.07, 0.058, wrap if ghoul else skin, 8)   # forearm
             if not ghoul:
-                arm.tube((0, -0.3, 0.0), (0, -0.37, 0.014), 0.078, 0.074, cloth_hi, 8)  # sleeve cuff
+                arm.tube((0, -0.3, 0.0), (0, -0.37, 0.014), 0.078, 0.074, mix(robe, (1, 1, 1), 0.12), 8)  # cuff
             arm.ball((0, -0.61, 0.06), (0.085, 0.1, 0.09), skin)                        # hand
-            if kind in ("raider", "bandit_king") and s == 1:     # curved scimitar
-                steel = (0.8, 0.8, 0.85)
-                arm.box((0, -0.62, 0.1), (0.05, 0.05, 0.16), (0.3, 0.2, 0.1))
-                arm.slab((0, -0.62, 0.16), (0, -0.6, 0.62), 0.07, 0.02, steel)
-                arm.slab((0, -0.6, 0.62), (0, -0.5, 0.85), 0.06, 0.02, steel)
-            # Arms hang along local -y and are swung forward by a positive pitch; local +z then points
-            # up, so anything held "in front of" the hand here ends up pointing forward in the world.
-            if kind in RIDERS and not self.bow and s == 1:       # revolver in the shooting hand
-                metal = (0.16, 0.16, 0.18)
-                arm.box((0, -0.64, 0.0), (0.05, 0.07, 0.15), (0.35, 0.22, 0.12))     # grip
-                arm.box((0, -0.68, 0.1), (0.06, 0.16, 0.08), metal)                   # cylinder and frame
-                arm.tube((0, -0.68, 0.11), (0, -0.92, 0.11), 0.022, 0.022, metal, 6)  # barrel
-            if (kind == "archer" or self.bow) and s == -1:     # a recurve bow held out in the bow hand
-                wood, string = (0.45, 0.28, 0.12), (0.92, 0.9, 0.82)
-                tips = [(0, -0.62 - 0.14 * (1 - (z / 0.55) ** 2), 0.06 + z) for z in (-0.55, -0.3, 0.0, 0.3, 0.55)]
-                for a, b in zip(tips, tips[1:]):
-                    arm.tube(a, b, 0.025, 0.025, wood, 5)
-                arm.tube(tips[0], tips[-1], 0.006, 0.006, string, 3)
+            self._held(arm, kind, s)
             arm.node(shoulder)
             self.arms.append((shoulder, s))
-        self.gun = None
+
+    def _held(self, arm, kind, s):
+        """What's in this hand. Arms hang along local -y and are swung forward by a positive pitch; local +z then
+        points up, so anything held "in front of" the hand here ends up pointing forward in the world."""
+        if kind in ("raider", "bandit_king") and s == 1:     # curved scimitar
+            steel = (0.8, 0.8, 0.85)
+            arm.box((0, -0.62, 0.1), (0.05, 0.05, 0.16), (0.3, 0.2, 0.1))
+            arm.slab((0, -0.62, 0.16), (0, -0.6, 0.62), 0.07, 0.02, steel)
+            arm.slab((0, -0.6, 0.62), (0, -0.5, 0.85), 0.06, 0.02, steel)
+        if kind in RIDERS and not self.bow and s == 1:       # revolver in the shooting hand
+            metal = (0.16, 0.16, 0.18)
+            arm.box((0, -0.64, 0.0), (0.05, 0.07, 0.15), (0.35, 0.22, 0.12))     # grip
+            arm.box((0, -0.68, 0.1), (0.06, 0.16, 0.08), metal)                   # cylinder and frame
+            arm.tube((0, -0.68, 0.11), (0, -0.92, 0.11), 0.022, 0.022, metal, 6)  # barrel
+        if (kind == "archer" or self.bow) and s == -1:     # a recurve bow held out in the bow hand
+            wood, string = (0.45, 0.28, 0.12), (0.92, 0.9, 0.82)
+            tips = [(0, -0.62 - 0.14 * (1 - (z / 0.55) ** 2), 0.06 + z) for z in (-0.55, -0.3, 0.0, 0.3, 0.55)]
+            for a, b in zip(tips, tips[1:]):
+                arm.tube(a, b, 0.025, 0.025, wood, 5)
+            arm.tube(tips[0], tips[-1], 0.006, 0.006, string, 3)
+
+    def _gear(self, kind, textures):
+        """A gunman's long rifle, and an archer's quiver."""
         if kind == "gunman":                     # long rifle held across the chest, between both hands
             self.gun = self.attachNewNode("rifle")       # pivots at the shoulder so it can kick when fired
             self.gun.setPos(0.1, 1.33, -0.1)
@@ -6033,17 +6114,6 @@ class Humanoid(Enemy):
                 quiver.tube(q, (q[0] - 0.05, q[1] + 0.18, q[2]), 0.012, 0.012, (0.5, 0.36, 0.2), 4)
                 quiver.ball((q[0] - 0.05, q[1] + 0.2, q[2]), (0.03, 0.06, 0.03), (0.85, 0.2, 0.15))
             quiver.node(self)
-        self.wheels = []
-        self.gallop = []                         # a ridden horse's legs (see animate_body)
-        self.bike_node = None
-        self.bike_kind = "bike"
-        self.base_speed = self.speed
-        if kind in RIDERS:                       # a motorcycle (or, for an outlaw, a horse) under the rider
-            self.bike_node = None
-            self.set_bike("horse" if kind == "outlaw" else "bike")
-            self.muzzle_flash = additive(glowing(quad_node(self, textures.glow, 0.6, (1, 0.8, 0.4, 1))))
-            self.muzzle_flash.setPos(0.15, 1.5, 0.96)
-            set_visible(self.muzzle_flash, False)
 
     def set_bike(self, kind):
         """Put a rider on a motorcycle of this kind (or on a horse): its look, and how fast he rides."""
@@ -8325,8 +8395,9 @@ class Game(Entity):
         if enemy is None or enemy not in self.horde.active or enemy.dead:
             return
         enemy.aware = True
-        aim = Vec3(message["ax"], 0, message["az"])
-        self.particles.blood(enemy.centre(), aim, 10, 4)
+        aim = Vec3(float(message["ax"]), 0.0, float(message["az"]))
+        # noinspection PyTypeChecker
+        self.particles.blood(enemy.centre(), aim, 10, 4)      # (PyCharm can't see ursina Vec3's x and z)
         if enemy.hurt(message["dmg"]):
             before = len(self.bikes)
             self.on_kill(enemy, aim)
@@ -8697,11 +8768,11 @@ class Game(Entity):
             self.send_home(crowd)
         self.crowds = {}
         self.gangs = []
-        main = self.main_bike if self.main_bike is not bike else None    # your main bike follows you over
+        own = self.main_bike if self.main_bike is not bike else None     # your main bike follows you over
         for parked in self.bikes:
-            if parked is not bike and parked is not main:
+            if parked is not bike and parked is not own:
                 parked.remove()
-        self.bikes = [b for b in (bike, main) if b is not None]
+        self.bikes = [b for b in (bike, own) if b is not None]
         for drop in self.drops:
             drop.node.removeNode()
         for dart in self.darts:
@@ -8752,11 +8823,11 @@ class Game(Entity):
         if bike is not None:                     # your motorcycle comes with you
             bike.x, bike.y, bike.z, bike.heading = p.x, p.y, p.z, p.rotation_y
             bike.place()
-        if main is not None:                     # ...and your main bike is parked right beside you
+        if own is not None:                      # ...and your main bike is parked right beside you
             rad = math.radians(p.rotation_y + 90)
-            main.x, main.z = p.x + math.sin(rad) * 2.5, p.z + math.cos(rad) * 2.5
-            main.y, main.heading = land.ground(main.x, main.z), p.rotation_y
-            main.place(tilt=12)
+            own.x, own.z = p.x + math.sin(rad) * 2.5, p.z + math.cos(rad) * 2.5
+            own.y, own.heading = land.ground(own.x, own.z), p.rotation_y
+            own.place(tilt=12)
         self.sleep_fade = 1.6                    # the screen fades in from black
         self.apply_environment(self.storm.strength)
 
@@ -11453,7 +11524,7 @@ class Game(Entity):
                 spots = self.world.oases
             else:
                 spots = []
-            target = min(spots, key=lambda q: math.hypot(q[0] - p.x, q[1] - p.z)) if spots else None
+            target = min(spots, key=lambda spot: math.hypot(spot[0] - p.x, spot[1] - p.z)) if spots else None
             if target is None or math.hypot(target[0] - p.x, target[1] - p.z) > 400:
                 icon.enabled = False
                 continue
