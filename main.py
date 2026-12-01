@@ -84,7 +84,10 @@ loadPrcFileData("", "notify-level-prc error\nnotify-level-png error")
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops    # noqa: E402
 from ursina import (Ursina, Entity, Text, Vec2, Vec3, Vec4, color, camera, window,  # noqa: E402
-                    held_keys, scene, Texture, Mesh, Audio, Shader, invoke, Button, curve, destroy)
+                    held_keys, scene, Texture, Mesh, Audio, Shader, invoke, Button, curve, destroy, InputField)
+import json                                                              # noqa: E402
+import queue                                                             # noqa: E402
+import socket                                                            # noqa: E402
 from ursina.shaders.unlit_shader import unlit_shader                     # noqa: E402
 from panda3d.core import (SamplerState, TransparencyAttrib, ColorBlendAttrib, WindowProperties,  # noqa: E402
                           NodePath, DepthOffsetAttrib, GeomVertexArrayFormat,
@@ -486,6 +489,166 @@ def panda_texture(img, mip=True):
     if mip:
         tex.setAnisotropicDegree(8)       # sand and stone stay crisp when seen at a low angle
     return tex
+
+
+# --------------------------------------------------------------------------
+#  Two-player co-op: a direct connection between two computers, joined with a lobby code
+# --------------------------------------------------------------------------
+NET_PORT = 47820            # the host listens on the first free port from here (up to NET_PORT + 15)
+NET_RATE = 1 / 15           # seconds between state updates sent to your partner
+CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"     # no I, L, O or U - easy to read out loud
+
+
+def lobby_code(ip, port):
+    """An address and port packed into 8 letters, like 4K2M-9QXA."""
+    number = int.from_bytes(bytes(int(part) for part in ip.split(".")) + bytes([port - NET_PORT]), "big")
+    text = ""
+    for _ in range(8):
+        text = CODE_ALPHABET[number % 32] + text
+        number //= 32
+    return text[:4] + "-" + text[4:]
+
+
+def parse_code(text):
+    """The address and port inside a lobby code (forgiving about dashes, spaces, case, O/0 and I/L/1)."""
+    clean = text.upper().replace("-", "").replace(" ", "").replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(clean) != 8 or any(ch not in CODE_ALPHABET for ch in clean):
+        raise ValueError("a lobby code has 8 letters and numbers, like 4K2M-9QXA")
+    number = 0
+    for ch in clean:
+        number = number * 32 + CODE_ALPHABET.index(ch)
+    raw = number.to_bytes(5, "big")
+    return ".".join(str(b) for b in raw[:4]), NET_PORT + raw[4]
+
+
+def network_label(ip):
+    """What kind of network an address is on, so the host knows which code to give."""
+    a, b = (int(part) for part in ip.split(".")[:2])
+    if a == 192 and b == 168 or a == 10 or a == 172 and 16 <= b <= 31:
+        return "same Wi-Fi / home network"
+    if a == 26:
+        return "Radmin VPN"
+    if a == 25:
+        return "Hamachi"
+    if a == 100 and 64 <= b <= 127:
+        return "Tailscale / ZeroTier VPN"
+    return "internet (needs port forwarding)"
+
+
+def local_addresses():
+    """This computer's own IPv4 addresses (home network first, then VPNs)."""
+    found = set()
+    try:
+        found.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("192.0.2.1", 9))                  # picks the main network (sends nothing)
+        found.add(probe.getsockname()[0])
+        probe.close()
+    except OSError:
+        pass
+    order = ("same", "Radmin", "Tailscale", "Hamachi", "internet")
+    found = [ip for ip in found if not ip.startswith(("127.", "169.254.", "0."))]
+    return sorted(found, key=lambda ip: next(k for k, word in enumerate(order) if network_label(ip).startswith(word)))
+
+
+class Net:
+    """One connection to your partner: newline-separated JSON messages over TCP, read on a background thread."""
+
+    def __init__(self):
+        self.listener = None
+        self.peer = None
+        self.port = None
+        self.alive = False
+        self.error = None
+        self.inbox = queue.Queue()
+        self.lock = threading.Lock()
+
+    def host(self):
+        """Start waiting for a partner. Returns the port, or None if no port could be opened."""
+        for port in range(NET_PORT, NET_PORT + 16):
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server.bind(("", port))
+            except OSError:
+                server.close()
+                continue
+            server.listen(1)
+            self.listener, self.port = server, port
+            threading.Thread(target=self._accept, daemon=True).start()
+            return port
+        self.error = "no free network port"
+        return None
+
+    def _accept(self):
+        try:
+            conn, _ = self.listener.accept()
+        except OSError:
+            return
+        self._attach(conn)
+
+    def join(self, ip, port):
+        def connect():
+            try:
+                conn = socket.create_connection((ip, port), timeout=6)
+            except OSError as err:
+                self.error = "couldn't reach the host (%s)" % (err.strerror or err)
+                return
+            self._attach(conn)
+        threading.Thread(target=connect, daemon=True).start()
+
+    def _attach(self, conn):
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(None)
+        self.peer = conn
+        self.alive = True
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        buffer = b""
+        try:
+            while True:
+                data = self.peer.recv(65536)
+                if not data:
+                    break
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if line:
+                        self.inbox.put(json.loads(line))
+        except (OSError, ValueError):
+            pass
+        self.alive = False
+        self.inbox.put({"t": "bye"})
+
+    def send(self, message):
+        if not self.alive:
+            return
+        data = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+        with self.lock:
+            try:
+                self.peer.sendall(data)
+            except OSError:
+                self.alive = False
+
+    def poll(self):
+        messages = []
+        while True:
+            try:
+                messages.append(self.inbox.get_nowait())
+            except queue.Empty:
+                return messages
+
+    def close(self):
+        self.alive = False
+        for sock in (self.peer, self.listener):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 def quiet_entities():
@@ -2842,8 +3005,8 @@ class Placer:
 
 
 class World:
-    def __init__(self, textures, static_root, fx_root):
-        self.seed = random.randrange(1 << 30)
+    def __init__(self, textures, static_root, fx_root, seed=None):
+        self.seed = random.randrange(1 << 30) if seed is None else seed   # the same seed builds the same land
         self.textures = textures
         self.static_root = static_root
         self.fx_root = fx_root
@@ -4866,6 +5029,8 @@ class Enemy(Entity):
         self.recoil = 0.0                   # time left in a gun kick / bowstring snap
         self.flinch = 0.0                   # time left in the "I've been hit" jolt
         self.bike_node = None               # motorcycle bandits' bike (see Humanoid)
+        self.net_key = ""                   # co-op: its name on both computers (see Horde)
+        self.net_goal = None                # co-op guest: where the host last saw it (x, y, z, heading)
         self.legs = []
         self.wings = []
         self.tail = self.attachNewNode("tail")
@@ -5734,6 +5899,11 @@ class Horde:
                       "bandit_king": [Humanoid("bandit_king", textures) for _ in range(2)],
                       "cave_mother": [Beetle("cave_mother") for _ in range(2)],
                       "scorpion_king": [Scorpion("scorpion_king") for _ in range(2)]}
+        self.by_key = {}                 # "kind:n" -> creature: the same name for the same creature on both
+        for kind, pool in self.pools.items():       # computers in co-op
+            for n, enemy in enumerate(pool):
+                enemy.net_key = "%s:%d" % (kind, n)
+                self.by_key[enemy.net_key] = enemy
         self.active = []
         self.clock = 6.0
 
@@ -6640,6 +6810,7 @@ class Hud:
         self.shop_buttons = {}
         self.textures = textures
         self.loadout, self.loadout_buttons, self.begin_button = self._loadout(textures)
+        self.lobby = self._lobby()
         self.cause = Text(parent=self.dead_ui, text="", origin=(0, 0), y=0.04 + 0.42 - DEATH_CAUSE_Y * 0.84 / 900,
                           scale=1.4, color=color.rgb32(130, 26, 16), z=-0.05)
         self.selected = -1
@@ -6843,7 +7014,45 @@ class Hud:
              color=color.rgb32(255, 236, 200), z=-0.02)
         Text(parent=root, text="press Enter", origin=(0, 0), position=(0, -0.28), scale=0.65,
              color=color.rgb32(255, 210, 170), z=-0.02)
+        self.host_button, self.join_button = (               # two-player co-op
+            Button(parent=root, model="quad", color=color.rgb32(70, 110, 130), position=(x, -0.335), scale=(0.2, 0.05),
+                   highlight_color=color.rgb32(95, 145, 170), pressed_color=color.rgb32(50, 80, 95))
+            for x in (-0.11, 0.11))
+        for x, label in ((-0.11, "HOST CO-OP"), (0.11, "JOIN CO-OP")):
+            Text(parent=root, text=label, origin=(0, 0), position=(x, -0.335), scale=0.85,
+                 color=color.rgb32(235, 248, 255), z=-0.02)
         return root, buttons, begin
+
+    def _lobby(self):
+        """The co-op lobby card: lobby codes to give out, or a box to type one in."""
+        root = Entity(parent=camera.ui, z=-1.6, enabled=False)
+        page = journal_image(1200, 820, "CO-OP LOBBY")
+        Entity(parent=root, model="quad", texture=ui_texture(page), scale=(0.8 * 1200 / 820, 0.8), z=0.05)
+        ink = color.rgb32(70, 38, 18)
+        self.lobby_info = Text(parent=root, text="", origin=(0, 0), y=0.2, scale=1.15, color=ink, z=-0.02)
+        self.lobby_codes = Text(parent=root, text="", origin=(0, 0), y=0.06, scale=1.45, color=color.rgb32(150, 34, 22),
+                                z=-0.02)
+        self.lobby_status = Text(parent=root, text="", origin=(0, 0), y=-0.1, scale=0.9,
+                                 color=color.rgb32(110, 72, 40), z=-0.02)
+        self.lobby_field = InputField(parent=root, y=0.07, character_limit=11, z=-0.03)
+        self.lobby_field.scale = (0.4, 0.06)
+        self.lobby_join = Button(parent=root, model="quad", color=color.rgb32(150, 60, 20), position=(0.12, -0.24),
+                                 scale=(0.2, 0.06), highlight_color=color.rgb32(205, 95, 35), z=-0.02)
+        Text(parent=self.lobby_join, text="JOIN", origin=(0, 0), scale=(5, 16.7), color=color.rgb32(255, 236, 200),
+             z=-0.01)
+        self.lobby_cancel = Button(parent=root, model="quad", color=color.rgb32(110, 80, 60), position=(-0.12, -0.24),
+                                   scale=(0.2, 0.06), highlight_color=color.rgb32(140, 105, 80), z=-0.02)
+        Text(parent=self.lobby_cancel, text="CANCEL", origin=(0, 0), scale=(5, 16.7),
+             color=color.rgb32(255, 236, 200), z=-0.01)
+        return root
+
+    def show_lobby(self, on, typing=False):
+        self.lobby.enabled = on
+        self.loadout.enabled = not on and self.title_ui.enabled     # the gear journal steps aside meanwhile
+        self.lobby_field.enabled = on and typing
+        self.lobby_join.enabled = on and typing
+        if on and typing:
+            self.lobby_field.active = True
 
     def mark_loadout(self, picks):
         for (slot, kind), button in self.loadout_buttons.items():
@@ -6869,6 +7078,8 @@ class Hud:
         self.loadout.enabled = name == "title"
         self.title_ui.enabled = name == "title"
         self.dead_ui.enabled = name == "dead"
+        if name != "title":
+            self.show_lobby(False)
         for mote in self.motes:
             mote[0].enabled = name in ("title", "dead")
         self.root.enabled = name is None or name == "pause"
@@ -6941,6 +7152,20 @@ class Game(Entity):
         self.coin_clock = 4.0
         self.market_fx_clock = 0.0
         self.quiet_clock = 0.0                   # time until entities without update/input are flagged again
+        # two-player co-op (see the "co-op" section): the connection and what we know of your partner
+        self.net = None                          # a Net while connected (or waiting in the lobby)
+        self.net_role = None                     # "host" (runs the creatures) or "guest" (sees the host's)
+        self.lobby_mode = None                   # "host" / "join" while the lobby card is open
+        self.net_clock = 0.0
+        self.partner = None                      # your partner's latest state: x, y, z, yaw, ride, land, safe
+        self.partner_invul = 0.0                 # a moment of grace after your partner is hit (host side)
+        self.proxy = False                       # (host) a creature is acting against your partner right now
+        self.mirror = {}                         # (guest) the host's creatures shown here: key -> enemy
+        self.storm_phase = "calm"
+        self.partner_walker = Humanoid("patron", self.textures, 1)
+        self.partner_rider = Humanoid("buddy", self.textures)
+        self.partner_tag = Text(parent=scene, text="PARTNER", billboard=True, origin=(0, 0), scale=1.2,
+                                color=color.rgb32(140, 230, 255), enabled=False)
         self.buddy = Humanoid("buddy", self.textures)    # the biker you can hire at a bar
         self.buddy.set_bike("racer")
         self.buddy_time = 0.0                    # seconds he still rides with you
@@ -7082,6 +7307,10 @@ class Game(Entity):
             button.on_click = (lambda s=slot, k=kind: self.pick(s, k))
         self.hud.begin_button.on_click = self.begin
         self.hud.rise_button.on_click = self.new_map
+        self.hud.host_button.on_click = self.host_lobby
+        self.hud.join_button.on_click = self.join_lobby
+        self.hud.lobby_join.on_click = self.try_join
+        self.hud.lobby_cancel.on_click = self.cancel_lobby
         self.hud.mark_loadout(self.picks)
         self.hud.show("title")
         self.title_scene()
@@ -7253,9 +7482,9 @@ class Game(Entity):
         self.apply_environment(0.0)
         self.hud.say("Survive. Find shade, water and shelter - the nights are dangerous.", 6)
 
-    def new_map(self):
+    def new_map(self, seed=None):
         """After a death: throw the old desert (and badlands) away, raise a brand new desert and go back to
-        the start menu."""
+        the start menu. (A co-op guest raises the host's desert: the same seed builds the same land.)"""
         for land in (self.desert, self.badlands):
             if land is None:
                 continue
@@ -7284,7 +7513,7 @@ class Game(Entity):
             trader.enabled = False
         self.traders = {}
         self.send_patrons_home()
-        self.world = self.desert = World(self.textures, self.static_root, self.fx_root)
+        self.world = self.desert = World(self.textures, self.static_root, self.fx_root, seed)
         self.world.blocks = self.blocks
         self.place_camels(self.world)
         self.apply_environment(0.0)
@@ -7371,7 +7600,7 @@ class Game(Entity):
                                                  heading + random.uniform(-15, 15), kind))
             bx_, base, bz_ = place.point(World.BAR_TRADER[0], 0, World.BAR_TRADER[1])
             front = place.point(0, 0, -20)
-            role = random.Random(hash((self.world.seed, "bar", index))).choice(ROLE_NAMES)   # a random trade
+            role = random.Random(self.world.seed * 31 + index).choice(ROLE_NAMES)   # a random trade
             self.tend_trader(index, role, bx_, base, bz_, math.degrees(math.atan2(front[0] - bx_, front[2] - bz_)),
                              d, dt)
             spots = []
@@ -7426,7 +7655,7 @@ class Game(Entity):
         stalls = len(w.market_traders)
         if stalls < 4:                                      # (the hall isn't built yet)
             return []
-        rnd = random.Random(hash((w.seed, "market")))
+        rnd = random.Random(w.seed * 37 + 5)
         must = ("cook", "armorer", "bike_tuner")
         others = rnd.sample([r for r in ROLE_NAMES if r not in must], stalls - len(must))
         roles = [""] * stalls
@@ -7535,6 +7764,287 @@ class Game(Entity):
         for bubble in self.bubbles:
             bubble[0].enabled = False
         self.speakers.clear()
+
+    # ---- co-op: two players, one desert ------------------------------------------------
+    # The host runs the game as usual - creatures, storms, time of day - and hunts whichever of you is closer.
+    # The guest builds the same desert from the host's seed, shows the host's creatures where the host says they
+    # are, and sends its hits to the host. Each of you keeps your own health, gear, chests and pickups.
+    def host_lobby(self):
+        self.cancel_lobby()
+        self.net, self.net_role, self.lobby_mode = Net(), "host", "host"
+        port = self.net.host()
+        if port is None:
+            self.lobby_text("Couldn't open a network port on this computer.", "")
+            return
+        codes = ["%s     (%s)" % (lobby_code(ip, port), network_label(ip)) for ip in local_addresses()[:4]]
+        self.lobby_text("Give your partner the code for the network you share:",
+                        "\n".join(codes) or "(no network found)",
+                        "Waiting for your partner to join...\n(If Windows asks, allow Python through the firewall.)")
+
+    def join_lobby(self):
+        self.cancel_lobby()
+        self.lobby_mode = "join"
+        self.lobby_text("Type the lobby code your partner gave you:", "", "", typing=True)
+
+    def try_join(self):
+        try:
+            ip, port = parse_code(self.hud.lobby_field.text)
+        except ValueError as err:
+            self.lobby_text("Type the lobby code your partner gave you:", "", "That code doesn't look right - %s."
+                            % err, typing=True)
+            return
+        if self.net is not None:
+            self.net.close()
+        self.net, self.net_role = Net(), "guest"
+        self.net.join(ip, port)
+        self.lobby_text("Connecting to your partner...", "", "", typing=True)
+
+    def cancel_lobby(self):
+        if self.net is not None and self.state == "title":
+            self.net.close()
+            self.net, self.net_role = None, None
+        self.lobby_mode = None
+        self.hud.show_lobby(False)
+
+    def lobby_text(self, top, codes, bottom="", typing=False):
+        self.hud.show_lobby(True, typing)
+        set_text(self.hud.lobby_info, top)
+        set_text(self.hud.lobby_codes, codes)
+        set_text(self.hud.lobby_status, bottom)
+
+    def lobby_tick(self):
+        """The lobby card is open: wait for the connection, then both of you set out."""
+        net = self.net
+        if net is None:
+            return
+        if net.error and not net.alive:
+            self.lobby_text("Couldn't connect: %s." % net.error, "",
+                            "Check the code, that the host is waiting in the lobby, and that you're on the same "
+                            "network or VPN.", typing=True)
+            net.error = None
+            return
+        if self.net_role == "host" and net.alive:
+            net.send({"t": "welcome", "seed": self.desert.seed})
+            self.hud.show_lobby(False)
+            self.lobby_mode = None
+            self.begin()
+            self.hud.say("Your partner joined - survive together!", 4)
+            return
+        for message in net.poll():
+            if message.get("t") == "welcome":
+                self.hud.show_lobby(False)
+                self.lobby_mode = None
+                self.new_map(message["seed"])               # the host's desert, stone for stone
+                p = self.player
+                p.x += 3.0
+                self.world.stream(p.x, p.z, 12)
+                self.begin()
+                self.hud.say("You joined your partner's desert - survive together!", 4)
+                return
+
+    def coop(self):
+        return self.net is not None and self.net.alive and self.state == "play"
+
+    def guest(self):
+        return self.net_role == "guest" and self.coop()
+
+    def net_send(self, message):
+        if self.coop():
+            self.net.send(message)
+
+    def net_tick(self, dt):
+        """Send our state a few times a second and act on everything your partner sent."""
+        if self.net is None:
+            return
+        self.partner_invul = max(0.0, self.partner_invul - dt)
+        self.net_clock -= dt
+        if self.net_clock <= 0 and self.net.alive:
+            self.net_clock = NET_RATE
+            p = self.player
+            me = {"t": "me", "x": round(p.x, 2), "y": round(p.y, 2), "z": round(p.z, 2),
+                  "yaw": round(p.rotation_y, 1), "land": self.world.biome, "safe": self.safe,
+                  "ride": self.riding.kind if self.riding is not None else ""}
+            if self.net_role == "host":
+                me["time"], me["day"] = round(self.day_time, 5), self.day
+                me["storm"] = self.storm.phase
+                me["foes"] = [[e.net_key, round(e.x, 2), round(e.y, 2), round(e.z, 2), round(e.rotation_y),
+                               int(e.dead), int(e.flash > 0), int(e.flash_time > 0), getattr(e, "bike_kind", "") or ""]
+                              for e in self.horde.active if e.kind != "worm"]
+            self.net.send(me)
+        for message in self.net.poll():
+            kind = message.get("t")
+            if kind == "me":
+                self.partner = message
+                if self.net_role == "guest":
+                    self.follow_host(message)
+            elif kind == "hit" and self.net_role == "host":
+                self.partner_hit(message)
+            elif kind == "killed":
+                self.kills += 1
+                if random.random() < 0.45:
+                    gain = random.randint(1, 2)
+                    self.fabrics += gain
+                    self.hud.say("+%d fabric%s" % (gain, "s" if gain > 1 else ""), 1.2)
+            elif kind == "hurt":
+                self.damage(message["dmg"], message["cause"])
+                if message.get("msg"):
+                    self.hud.say(message["msg"], 1.4)
+            elif kind == "block" and message["land"] == self.world.biome:
+                cell = tuple(message["c"])
+                if message["op"] and not self.blocks.taken(cell):
+                    self.blocks.add(cell, message["k"])
+                elif not message["op"]:
+                    self.blocks.remove(cell)
+                self.blocks.rebuild()
+            elif kind == "shot" and self.partner is not None:
+                self.play_near(message["gun"], self.partner["x"], self.partner["z"], 0.8, 120)
+            elif kind == "bye":
+                self.partner_left()
+                return
+
+    def partner_left(self):
+        self.net.close()
+        self.net, self.net_role, self.partner = None, None, None
+        for enemy in self.mirror.values():                 # the host's creatures fade away with the link
+            self.horde.release(enemy)
+        self.mirror = {}
+        self.show_partner()
+        if self.state == "play":
+            self.hud.say("Your partner left the game - you're on your own now.", 4)
+
+    def follow_host(self, state):
+        """(Guest) the host's clock, sandstorm and creatures."""
+        self.day_time, self.day = state["time"], state["day"]
+        if state["storm"] != self.storm_phase:
+            if state["storm"] == "warning":
+                self.hud.say("The wind is picking up - a SANDSTORM is coming! Find shelter!", 3.5)
+            self.storm_phase = state["storm"]
+        self.storm.phase, self.storm.clock = state["storm"], 1e9      # it follows the host's storm, not its own
+        here = state["land"] == self.world.biome
+        seen = set()
+        for key, x, y, z, yaw, dead, flash, shooting, bike in state["foes"] if here else []:
+            enemy = self.mirror.get(key)
+            if enemy is None:
+                enemy = self.horde.by_key.get(key)
+                if enemy is None or enemy.enabled:
+                    continue
+                enemy.spawn(x, y, z)
+                enemy.rotation_y = yaw
+                self.horde.active.append(enemy)
+                self.mirror[key] = enemy
+                if bike and enemy.kind in RIDERS:
+                    enemy.set_bike(bike)
+            seen.add(key)
+            enemy.net_goal = (x, y, z, yaw)
+            if dead and not enemy.dead:
+                enemy.hurt(enemy.hp + 100)                  # falls over, just as it did at the host's
+            if flash:
+                enemy.flash = 0.1
+            if shooting and enemy.flash_time <= 0 and enemy.muzzle_flash is not None:
+                set_visible(enemy.muzzle_flash, True)
+                enemy.flash_time = 0.08
+                self.play_near("rifle" if enemy.kind == "gunman" else "pistol", x, z, 0.6, 90)
+        for key in [k for k in self.mirror if k not in seen]:
+            self.horde.release(self.mirror.pop(key))
+
+    def mirror_creatures(self, dt):
+        """(Guest) glide each of the host's creatures towards where the host last saw it."""
+        for enemy in self.mirror.values():
+            enemy.t += dt
+            if enemy.flash > 0:
+                enemy.flash -= dt
+                if not enemy.dead:
+                    enemy.color = color.rgba(3, 1.4, 1.4, 1) if enemy.flash > 0 else color.white
+            if enemy.flash_time > 0:
+                enemy.flash_time -= dt
+                if enemy.flash_time <= 0 and enemy.muzzle_flash is not None:
+                    set_visible(enemy.muzzle_flash, False)
+            if enemy.dead or enemy.net_goal is None:
+                continue
+            x, y, z, yaw = enemy.net_goal
+            follow = min(1.0, dt * 10)
+            moved = math.hypot(x - enemy.x, z - enemy.z)
+            enemy.x += (x - enemy.x) * follow
+            enemy.y += (y - enemy.y) * follow
+            enemy.z += (z - enemy.z) * follow
+            enemy.rotation_y += ((yaw - enemy.rotation_y + 180) % 360 - 180) * follow
+            enemy.animate_body(14 if moved > 0.05 else 0)
+
+    def partner_hit(self, message):
+        """(Host) your partner hit one of the creatures."""
+        enemy = self.horde.by_key.get(message["id"])
+        if enemy is None or enemy not in self.horde.active or enemy.dead:
+            return
+        enemy.aware = True
+        aim = Vec3(message["ax"], 0, message["az"])
+        self.particles.blood(enemy.centre(), aim, 10, 4)
+        if enemy.hurt(message["dmg"]):
+            self.on_kill(enemy, aim)
+            self.kills -= 1                              # (it's your partner's kill)
+            self.net_send({"t": "killed", "kind": enemy.kind})
+
+    def hit_enemy(self, enemy, damage, aim):
+        """Hurt a creature. A guest's hits go to the host, who runs the creatures. Returns True if it died."""
+        if self.guest():
+            enemy.flash = 0.12
+            self.net_send({"t": "hit", "id": enemy.net_key, "dmg": round(damage, 3), "ax": round(aim.x, 3),
+                           "az": round(aim.z, 3)})
+            return False
+        killed = enemy.hurt(damage)
+        if killed:
+            self.on_kill(enemy, aim)
+        return killed
+
+    def partner_spot(self):
+        """(Host) where your partner is, if they're alive in this same land."""
+        q = self.partner
+        if not self.coop() or q is None or q["land"] != self.world.biome:
+            return None
+        return q["x"], q["y"], q["z"]
+
+    def show_partner(self, dt=0.0):
+        """Your partner, drawn walking - or riding - where they really are, with a name tag over them."""
+        q = self.partner
+        visible = q is not None and self.coop() and q["land"] == self.world.biome
+        riding = visible and q["ride"] != ""
+        walker, rider = self.partner_walker, self.partner_rider
+        walker.enabled = visible and not riding
+        rider.enabled = riding
+        self.partner_tag.enabled = visible
+        if not visible:
+            return
+        body = rider if riding else walker
+        if riding and q["ride"] != rider.bike_kind:
+            rider.set_bike(q["ride"])
+        follow = min(1.0, dt * 12)
+        moved = math.hypot(q["x"] - body.x, q["z"] - body.z)
+        if moved > 30:                                   # (just appeared, or travelled): jump there
+            body.position = (q["x"], q["y"], q["z"])
+        else:
+            body.x += (q["x"] - body.x) * follow
+            body.y += (q["y"] - body.y) * follow
+            body.z += (q["z"] - body.z) * follow
+        body.rotation_y = q["yaw"]
+        body.t += dt
+        body.animate_body(12 if moved > 0.04 else 0)
+        self.partner_tag.position = (body.x, body.y + (2.9 if riding else 2.3), body.z)
+
+    def coop_respawn(self):
+        """In co-op nobody is lost to the sands for good: your partner drags you back to your feet."""
+        p = self.player
+        if self.riding is not None:
+            self.dismount()
+        spot = self.partner_spot() if self.net_role == "host" else (
+            (self.partner["x"], self.partner["y"], self.partner["z"])
+            if self.partner is not None and self.partner["land"] == self.world.biome else None)
+        if spot is not None:
+            p.x, p.z = spot[0] + 1.5, spot[2]
+            p.y = self.floor_at(p.x, p.z, spot[1] + 1.0, 0.3)
+        self.health, self.water, self.sunburn = 60.0, max(self.water, 50.0), 0.0
+        self.invulnerable = 3.0
+        self.vy = 0.0
+        self.sfx.play("gulp", 0.8)
+        self.hud.say("You went down - your partner got you back on your feet! (60 health)", 4)
 
     def tend_trader(self, key, role, x, base, z, heading, d, dt):
         """Put a trader of this trade at his post when you come near (and take him away when you leave)."""
@@ -7660,8 +8170,7 @@ class Game(Entity):
                 if random.random() < 0.75:
                     aim = Vec3(target.x - b.x, 0, target.z - b.z).normalized()
                     self.particles.blood(target.centre(), aim * 0.3, 8, 3)
-                    if target.hurt(1.5):
-                        self.on_kill(target, aim)
+                    self.hit_enemy(target, 1.5, aim)
         b.animate_body(b.speed)
 
     def near_trader(self):
@@ -7793,7 +8302,7 @@ class Game(Entity):
         back = (-side[0], -side[1])
         if self.world is self.desert:
             if self.badlands is None:
-                self.badlands = Badlands(self.textures, self.static_root, self.fx_root)
+                self.badlands = Badlands(self.textures, self.static_root, self.fx_root, self.desert.seed + 7919)
                 self.badlands.blocks = Blocks(Entity(shader=desert_shader), self.textures)
                 self.place_camp_horses(self.badlands)
             self.badlands_door = back
@@ -7900,6 +8409,12 @@ class Game(Entity):
     def input(self, key):
         if key == "f11":
             invoke(self._match_border, delay=0.15)
+            return
+        if self.state == "title" and self.lobby_mode is not None:   # the co-op lobby card is open
+            if key == "escape":
+                self.cancel_lobby()
+            elif key == "enter" and self.lobby_mode == "join":
+                self.try_join()
             return
         if key in ("m", "n") and not self.inventory_open:     # music: M mute / unmute, N next song
             note = self.music.toggle() if key == "m" else self.music.skip()
@@ -8157,8 +8672,7 @@ class Game(Entity):
                 self.sfx.play("hit", 0.9)
                 camera.shake(duration=0.15, magnitude=0.5)
                 bike.speed *= 0.6 if enemy.boss or enemy.kind in ("beetle", "giant") else 0.85
-                if enemy.hurt(hit):
-                    self.on_kill(enemy, Vec3(dx / d, 0, dz / d))
+                self.hit_enemy(enemy, hit, Vec3(dx / d, 0, dz / d))
 
     # ---- inventory and dropping things -------------------------------------------
     def open_inventory(self):
@@ -8394,6 +8908,7 @@ class Game(Entity):
             self.vy = max(self.vy, 0.0)
             self.grounded = True
         self.blocks.rebuild()
+        self.net_send({"t": "block", "op": 1, "c": list(cell), "k": self.block_kind, "land": self.world.biome})
         self.block_stock[self.block_kind] -= 1
         self.cooldown = 0.18
         self.sfx.play("place", 0.8)
@@ -8411,6 +8926,7 @@ class Game(Entity):
         if kind is None:
             return
         self.blocks.rebuild()
+        self.net_send({"t": "block", "op": 0, "c": list(cell), "k": kind, "land": self.world.biome})
         self.block_stock[kind] += 1
         self.sfx.play("break", 0.7)
         self.particles.dust(self.blocks.centre(cell), 10)
@@ -8552,6 +9068,7 @@ class Game(Entity):
         self.cooldown = weapon["cooldown"] * self.haste()
         self.view.kick(weapon["kick"])
         self.sfx.play(item, 1.0)
+        self.net_send({"t": "shot", "gun": item})           # your partner hears it from where you stand
         camera.shake(duration=0.1, magnitude=0.12 * weapon["kick"])
         origin = camera.world_position
         aim = camera.forward.normalized()
@@ -8590,12 +9107,10 @@ class Game(Entity):
             if target.humanoid and hit_point.y > target.y + 1.55 * target.size:
                 damage *= 2                      # headshot
                 self.hud.say("Headshot!", 1.0)
-            killed = target.hurt(damage)
+            killed = self.hit_enemy(target, damage, aim)
             self.particles.blood(hit_point, aim, 26 if killed else 12, 7 if killed else 5)
             self.hit_time = 0.25 if killed else 0.15
             self.sfx.play("hit", 0.9)
-            if killed:
-                self.on_kill(target, aim)
         elif best_t < weapon["range"]:
             self.particles.dust(hit_point, 4)
             if self.solid_point(hit_point.x, hit_point.y, hit_point.z) or random.random() < 0.3:
@@ -8700,14 +9215,12 @@ class Game(Entity):
             enemy.aware = True
             push = enemy.centre() - origin
             push = Vec3(push.x, 0, push.z).normalized() if Vec3(push.x, 0, push.z).length() > 1e-3 else aim
-            killed = enemy.hurt(blade["damage"])
+            killed = self.hit_enemy(enemy, blade["damage"], aim)
             self.particles.blood(enemy.centre(), push, 22 if killed else 12, 5)
             self.sfx.play("hit", 1.0)
             self.hit_time = 0.25 if killed else 0.15
-            if not enemy.boss and not enemy.flying:                       # knocked back a step
+            if not enemy.boss and not enemy.flying and not self.guest():  # knocked back a step
                 self.nudge(enemy, push.x * 0.9, push.z * 0.9)
-            if killed:
-                self.on_kill(enemy, aim)
 
     def on_kill(self, enemy, aim):
         self.kills += 1
@@ -8812,10 +9325,14 @@ class Game(Entity):
         if self.state == "title":
             self.player.rotation_y += dt * 3
             self.world.stream(self.player.x, self.player.z, 0, slice_time=0.006)   # fill in the far ground
+            if self.lobby_mode is not None:
+                self.lobby_tick()
             return
         if self.state != "play":
             return
         self.elapsed += dt
+        self.net_tick(dt)
+        guest = self.guest()
         # new ground is built a few milliseconds per frame (skipped for a moment after a slow frame)
         self.stream_clock -= dt
         self.world.stream(self.player.x, self.player.z, 0, slice_time=0.0 if self.stream_clock > 0 else STREAM_SLICE)
@@ -8833,21 +9350,27 @@ class Game(Entity):
         self.body.update(dt, (p.x, p.y + seat, p.z), p.rotation_y, pace if walking else 0.0, self.riding is not None)
         self.survival(dt)
         self.weather(dt)
-        self.hazards(dt)
+        if not guest:                            # (a co-op guest gets its storms and creatures from the host)
+            self.hazards(dt)
         self.env_clock -= dt
         if self.env_clock <= 0:
             self.env_clock = 0.1
             self.apply_environment(self.storm.strength)
-        self.spawn_enemies(dt)
-        self.wake_camps()
-        self.enemies(dt)
+        if guest:
+            self.mirror_creatures(dt)
+        else:
+            self.spawn_enemies(dt)
+            self.wake_camps()
+            self.enemies(dt)
+        self.show_partner(dt)
         self.camp_people(dt)
         self.bar_life(dt)
         self.market_life(dt)
         self.buddy_life(dt)
         self.camel_life(dt)
         self.ground_shadows()
-        self.gang_clock(dt)
+        if not guest:
+            self.gang_clock(dt)
         if self.boost > 0:
             self.boost -= dt
             if self.boost <= 0:
@@ -8906,6 +9429,18 @@ class Game(Entity):
                 node.removeNode()
                 self.darts.remove(dart)
                 continue
+            buddy = self.partner_spot()
+            if buddy is not None and self.partner_invul <= 0:      # co-op: it can hit your partner too
+                body = Vec3(buddy[0], buddy[1] + 1.0, buddy[2])
+                k = clamp((body - start).dot(seg) / (seg.length_squared() or 1e-6), 0.0, 1.0)
+                if (start + seg * k - body).length() < 0.65:
+                    self.partner_invul = 0.3
+                    self.proxy = True
+                    self.attacked(damage, cause, message)
+                    self.proxy = False
+                    node.removeNode()
+                    self.darts.remove(dart)
+                    continue
             if miss < 3.0 and len(dart) < 8:             # it flew right past your ear
                 dart.append(True)
                 self.sfx.play("whizz", 0.55)
@@ -9352,6 +9887,11 @@ class Game(Entity):
 
     def attacked(self, amount, cause, message=None):
         """An enemy's bullet, arrow or blow. It can't touch you at home, in a bar or in the market."""
+        if self.proxy:                           # (co-op host) it was aimed at your partner: it lands over there
+            if self.partner is None or self.partner["safe"]:
+                return False
+            self.net_send({"t": "hurt", "dmg": round(amount, 2), "cause": cause, "msg": message})
+            return True
         if self.safe:
             return False
         self.damage(amount, cause)
@@ -9402,6 +9942,9 @@ class Game(Entity):
     def die(self):
         if self.state != "play":
             return
+        if self.coop():                          # with a partner, you're helped back up instead of lost
+            self.coop_respawn()
+            return
         self.state = "dead"
         self.close_inventory()
         self.close_shop()
@@ -9451,6 +9994,8 @@ class Game(Entity):
     def weather(self, dt):
         self.storm.update(dt, self.hud.say)
         self.sfx.wind(0.9 * self.storm.strength)
+        if self.guest():                         # the host keeps the time (see follow_host)
+            return
         before = self.day_time
         self.day_time = (self.day_time + dt / DAY_LENGTH) % 1.0
         if self.day_time < before:
@@ -9704,6 +10249,7 @@ class Game(Entity):
 
     def enemies(self, dt):
         p = self.player
+        partner = self.partner_spot()            # co-op: creatures hunt whichever of you is closer
         self.alert_cool = max(0.0, self.alert_cool - dt)
         for enemy in self.horde.active[:]:
             enemy.t += dt
@@ -9725,23 +10271,41 @@ class Game(Entity):
                 self.corpse(enemy, dt)
                 continue
             dist = math.hypot(p.x - enemy.x, p.z - enemy.z)
-            if dist > (120 if enemy.boss else 170):
+            buddy = partner if enemy.kind not in ("roc", "worm") else None
+            far = math.hypot(buddy[0] - enemy.x, buddy[2] - enemy.z) if buddy else 1e9
+            if min(dist, far) > (120 if enemy.boss else 170):
                 if enemy.camp is not None:       # the boss waits at home for your return
                     enemy.camp.boss_enemy = None
                 self.horde.release(enemy)
                 continue
             enemy.cool = max(0.0, enemy.cool - dt)
-            if enemy.toss is not None:
-                self.tumble(enemy, dt)
-            elif enemy.kind == "roc":
-                self.roc(enemy, dt)
-            elif enemy.kind == "worm":
-                self.worm(enemy, dt, dist)
-            elif enemy.flying:
-                self.fly(enemy, dt, dist)
+            if far < dist:                       # co-op: your partner is closer - it goes after them instead
+                home = (p.x, p.y, p.z)
+                p.x, p.y, p.z = buddy
+                self.proxy = True
+                self.invulnerable, self.partner_invul = self.partner_invul, self.invulnerable
+                try:
+                    self.act(enemy, dt, far)
+                finally:
+                    self.invulnerable, self.partner_invul = self.partner_invul, self.invulnerable
+                    self.proxy = False
+                    p.x, p.y, p.z = home
             else:
-                self.crawl(enemy, dt, dist)
+                self.act(enemy, dt, dist)
         self.separate()
+
+    def act(self, enemy, dt, dist):
+        """One creature's move this frame (towards self.player - or your partner, see enemies)."""
+        if enemy.toss is not None:
+            self.tumble(enemy, dt)
+        elif enemy.kind == "roc":
+            self.roc(enemy, dt)
+        elif enemy.kind == "worm":
+            self.worm(enemy, dt, dist)
+        elif enemy.flying:
+            self.fly(enemy, dt, dist)
+        else:
+            self.crawl(enemy, dt, dist)
 
     def separate(self):
         """Every creature has a solid body: they bump into each other (and you) instead of overlapping."""
