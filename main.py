@@ -268,7 +268,11 @@ ROLE_NAMES = tuple(TRADER_ROLES)
 SHADE_TIME = 300.0         # seconds a shade cloak keeps the sun off you
 MARKET_HALF = 22.0         # the underground market is a hall this many metres each way from its centre
 MARKET_DEPTH = 10.0        # ...dug this deep under the badlands
-BUDDY_TIME = 180.0        # seconds a hired biker buddy rides with you
+AI_NEAR = 60.0             # creatures further than this from every player think 10 times a second, not every frame
+BLEED_OUT = 120.0         # co-op: seconds a downed player waits for their partner before crawling back alone
+GIFT_REACH = 25.0          # ...and how close your partner must be to get a copy of a healing bottle you find
+REVIVE_REACH = 10         # ...and how close (metres) the partner must be to press H and revive them
+BUDDY_TIME = 180.0       # seconds a hired biker buddy rides with you
 BUDDY_RANGE = 32.0         # ...and how far away he spots and shoots enemies
 BAR_LINES = ("\"Sit down, stranger. The whiskey's warm but the shade is free.\"",
              "\"Saw a gang of bikers out east this morning. Keep your head down.\"",
@@ -821,6 +825,7 @@ class Relay:
         self.acked = 0                   # ...and the newest of ours they confirmed
         self.acked_at = 0.0
         self.seen = set()                # message numbers already received (copies come through several relays)
+        self.partner_me_seq = 0          # the newest position update from your partner so far
         self.seen_lock = threading.Lock()
         self.switched = 0.0
         self.hello = 0.0
@@ -854,8 +859,12 @@ class Relay:
         seq, ack = message.pop("q", None), message.pop("k", None)
         if seq is not None:
             with self.seen_lock:
-                if seq in self.seen or (seq <= self.partner_seq and message.get("t") == "me"):
-                    return                                       # (a copy through another relay, or a stale position)
+                if seq in self.seen:
+                    return                                       # (a copy that came through another relay)
+                if message.get("t") == "me":                     # positions: only ever move forward in time
+                    if seq <= self.partner_me_seq:
+                        return
+                    self.partner_me_seq = seq
                 self.seen.add(seq)
                 if len(self.seen) > 2000:
                     self.seen = {s for s in self.seen if s > seq - 1000}
@@ -880,12 +889,9 @@ class Relay:
         self.seq += 1
         message = dict(message, q=self.seq, k=self.partner_seq)
         payload = json.dumps(message, separators=(",", ":")).encode()
-        if message.get("t") == "me":                             # the steady stream: through one relay
-            links[self.current].publish(payload)
-        else:                                                    # a hit, a block, a kill...: through every relay,
-            for link in links:                                   # so it gets there even if one relay is failing
-                if link.ready:
-                    link.publish(payload)
+        for link in links:                       # through every relay at once: the first copy to arrive is used, so
+            if link.ready:                       # one slow or lossy free relay can't make your partner stutter
+                link.publish(payload)
 
     def poll(self):
         now = time.time()
@@ -924,6 +930,54 @@ class Relay:
         for link in self.links:
             link.close()
         self.alive = False
+
+
+def held_items(body):
+    """Small models of everything a player can hold, in a person's right hand (one is shown at a time - see
+    Game.pose_partner). The arm hangs along local -y, so with the arm raised to aim, -y points forward out of the
+    hand (and +z points up): guns and blades lie along -y."""
+    hand = next(shoulder for shoulder, side in body.arms if side == 1)
+    metal, wood, dark = (0.18, 0.18, 0.2), (0.42, 0.25, 0.12), (0.1, 0.1, 0.11)
+    shapes = {}
+    mb = MeshBuilder()                                            # a revolver
+    mb.box((0, -0.64, 0.0), (0.05, 0.07, 0.15), wood)               # grip
+    mb.box((0, -0.68, 0.1), (0.06, 0.16, 0.08), metal)              # cylinder and frame
+    mb.tube((0, -0.68, 0.11), (0, -0.95, 0.11), 0.022, 0.02, metal, 6)   # barrel
+    shapes["pistol"] = mb
+    mb = MeshBuilder()                                            # a long rifle with a wooden stock
+    mb.tube((0, -0.5, 0.09), (0, -1.55, 0.09), 0.026, 0.022, dark, 8)    # barrel
+    mb.box((0, -0.95, 0.04), (0.06, 0.5, 0.08), wood)               # forestock
+    mb.slab((0, -0.55, 0.04), (0, -0.22, -0.04), 0.06, 0.11, wood)  # stock, back against the shoulder
+    shapes["rifle"] = mb
+    mb = MeshBuilder()                                            # a blade
+    mb.box((0, -0.62, 0.05), (0.04, 0.12, 0.05), wood)              # grip
+    mb.box((0, -0.69, 0.05), (0.12, 0.03, 0.03), (0.8, 0.62, 0.3))  # guard
+    mb.box((0, -0.92, 0.05), (0.015, 0.42, 0.06), (0.8, 0.82, 0.86))     # blade
+    shapes["blade"] = mb
+    mb = MeshBuilder()                                            # a building block
+    mb.box((0, -0.72, 0.12), (0.24, 0.24, 0.24), (0.86, 0.72, 0.5))
+    shapes["blocks"] = mb
+    mb = MeshBuilder()                                            # the water flask
+    mb.ball((0, -0.72, 0.1), (0.16, 0.2, 0.08), (0.55, 0.38, 0.2))
+    mb.tube((0, -0.6, 0.1), (0, -0.56, 0.1), 0.025, 0.025, dark, 6)
+    shapes["flask"] = mb
+    mb = MeshBuilder()                                            # a healing bottle
+    mb.ball((0, -0.72, 0.1), (0.12, 0.14, 0.12), (0.85, 0.12, 0.12))
+    mb.tube((0, -0.64, 0.1), (0, -0.58, 0.1), 0.025, 0.02, (0.9, 0.85, 0.75), 6)
+    shapes["bottle"] = mb
+    mb = MeshBuilder()                                            # a door, carried under the arm
+    mb.box((0, -0.7, 0.2), (0.06, 0.5, 0.32), (0.55, 0.38, 0.22))
+    shapes["door"] = mb
+    mb = MeshBuilder()                                            # a rolled-up bed
+    mb.tube((-0.12, -0.72, 0.12), (0.12, -0.72, 0.12), 0.09, 0.09, (0.75, 0.18, 0.15), 8)
+    shapes["bed"] = mb
+    nodes = {}
+    for name, shape in shapes.items():
+        holder = hand.attachNewNode("held-" + name)
+        shape.node(holder)
+        set_visible(holder, False)
+        nodes[name] = holder
+    return nodes
 
 
 def quiet_entities():
@@ -2441,6 +2495,104 @@ def compose_rock_song(song):
     return [math.tanh(v / peak * 1.5) * 0.92 for v in track]
 
 
+BADLANDS_SONGS = (   # slow, lonesome red-rock tunes for the badlands: echoing guitar, a whistle, hoofbeats
+    dict(title="Red Mesa Sundown", scale=(0, 2, 3, 5, 7, 8, 10), tonic=110.0, bpm=76, seed=901, hooves=False,
+         chords=(0, 5, 3, 4)),
+    dict(title="Hoodoo Trail", scale=(0, 2, 3, 5, 7, 9, 10), tonic=98.0, bpm=92, seed=902, hooves=True,
+         chords=(0, 3, 6, 4)),
+    dict(title="Ghost Town Wind", scale=(0, 1, 4, 5, 7, 8, 10), tonic=103.83, bpm=68, seed=903, hooves=False,
+         chords=(0, 1, 0, 6)),
+)
+
+
+def echo_into(track, samples, at, delay=0.32, feedback=0.38, repeats=3, gain=1.0):
+    """Add a sound to a track with a fading echo, like a guitar ringing off canyon walls."""
+    total = len(track)
+    for n in range(repeats + 1):
+        start = int((at + n * delay) * RATE)
+        level = gain * feedback ** n
+        for k, s in enumerate(samples[:max(0, total - start)]):
+            track[start + k] += s * level
+
+
+def compose_badlands_song(song):
+    """Write one original badlands tune: a fingerpicked clean guitar ringing with echo over a low drone, a lonely
+    whistled melody, soft kick and shaker - and, in some, a clip-clop of hooves."""
+    rnd = random.Random(song["seed"])
+    scale, tonic = song["scale"], song["tonic"]
+    eighth = 60.0 / song["bpm"] / 2
+    bar = eighth * 8
+
+    def pitch(degree):
+        octave, step = divmod(degree, len(scale))
+        return tonic * 2 ** (octave + scale[step] / 12)
+
+    plan = [("intro", 2), ("A", 8), ("B", 8), ("A", 8), ("outro", 2)]
+    total = int(RATE * (bar * sum(n for _, n in plan) + 5))
+    track = [0.0] * total
+
+    def put(samples, at, gain=1.0):
+        start = int(at * RATE)
+        for k, s in enumerate(samples[:max(0, total - start)]):
+            track[start + k] += s * gain
+
+    kick = thump(0.22, 95, 45, 0.8, 7.0)
+    shaker = [v * 0.12 for v in noise(rnd, 0.07, 30, 0.5, 0.0)]
+    hoof = layer(thump(0.07, 420, 260, 0.35, 30.0), [v * 0.15 for v in noise(rnd, 0.04, 40, 0.5, 0.0)])
+    pick_order = ("root", "fifth", "octave", "fifth", "high", "fifth", "octave", "fifth")   # a fingerpicked pattern
+
+    def arpeggio(at, root):
+        strings = {"root": pitch(root), "fifth": pitch(root) * 1.4983, "octave": pitch(root) * 2,
+                   "high": pitch(root + 2) * 2}
+        for k, string in enumerate(pick_order):
+            echo_into(track, guitar_pluck(rnd, strings[string], eighth * 2.5, 0.22, 0.35, 0.4988), at + k * eighth,
+                      gain=0.9 if k % 4 == 0 else 0.6)
+        put(guitar_pluck(rnd, pitch(root) / 2, bar * 0.9, 0.3, 0.55, 0.4993), at)   # a low bass string
+
+    def whistle(at, bars):
+        """A lonesome whistled line: long notes that slide a little into place, with a gentle vibrato."""
+        degree = rnd.choice((7, 9, 11))
+        when, end = at, at + bars * bar
+        while when < end - eighth * 2:
+            length = eighth * rnd.choice((2, 3, 4, 6, 8))
+            if rnd.random() < 0.25:                           # a breath of silence
+                when += length
+                continue
+            hz = pitch(degree)
+            echo_into(track, sweep(hz * 0.985, hz, length, 0.18, (1.0, 0.08), 0.01, 5.5, 0.06, 1.4), when,
+                      0.36, 0.3, 2)
+            when += length
+            degree = max(5, min(14, degree + rnd.choice((-2, -1, -1, 1, 1, 2))))
+
+    drone = sweep(tonic / 2, tonic / 2, total / RATE - 1, 0.05, (1.0, 0.5, 0.25), 0.002, 0.3, 2.0, 0.0)
+    put(drone, 0.5)
+    clock = 0.5
+    for section, section_bars in plan:
+        for b in range(section_bars):
+            bar_at = clock + b * bar
+            chord = song["chords"][b % len(song["chords"])]
+            arpeggio(bar_at, chord)
+            if section in ("A", "B"):
+                put(kick, bar_at, 0.8)
+                put(kick, bar_at + 4 * eighth, 0.6)
+                for n in range(8):
+                    put(shaker, bar_at + n * eighth, 1.0 if n % 2 else 0.6)
+                if song["hooves"] and section == "B":          # galloping hooves: da-da-DUM, da-da-DUM
+                    for beat in range(4):
+                        for offset, loud in ((0.0, 0.6), (0.33, 0.7), (0.62, 1.0)):
+                            put(hoof, bar_at + (beat * 2 + offset * 2) * eighth, loud)
+        if section in ("A", "B"):
+            whistle(clock + bar * 0.5, section_bars - 1)
+        clock += section_bars * bar
+    peak = max(abs(v) for v in track) or 1.0
+    fade_in, fade_out = int(RATE * 1.0), int(RATE * 4.0)
+    for idx in range(fade_in):
+        track[idx] *= idx / fade_in
+    for idx in range(fade_out):
+        track[total - 1 - idx] *= idx / fade_out
+    return [math.tanh(v / peak * 1.4) * 0.9 for v in track]
+
+
 def song_path(song):
     slug = song["title"].lower().replace(" ", "_").replace("'", "")
     return SFX_DIR / ("music_%s_v%d.wav" % (slug, MUSIC_VERSION))
@@ -2448,7 +2600,7 @@ def song_path(song):
 
 def song_order():
     """One calm song first (so music starts quickly), then the rock songs, then the other calm songs."""
-    return [DESERT_SONGS[0]] + list(ROCK_SONGS) + list(DESERT_SONGS[1:])
+    return [DESERT_SONGS[0]] + list(ROCK_SONGS) + list(BADLANDS_SONGS) + list(DESERT_SONGS[1:])
 
 
 def render_song_file(song):
@@ -2456,7 +2608,8 @@ def render_song_file(song):
     path = song_path(song)
     if path.exists():
         return
-    samples = compose_rock_song(song) if song in ROCK_SONGS else compose_song(song)
+    samples = (compose_rock_song(song) if song in ROCK_SONGS else
+               compose_badlands_song(song) if song in BADLANDS_SONGS else compose_song(song))
     SFX_DIR.mkdir(exist_ok=True)
     part = path.with_suffix(".part%d" % os.getpid())
     with wave.open(str(part), "wb") as wav:
@@ -2492,6 +2645,8 @@ class Music:
         self.app = app
         self.songs = []                  # (path, title) - the game's own songs join as soon as they are rendered
         self.boost_songs = []            # the fast rock songs for adrenaline
+        self.badlands_songs = []         # the slow red-rock tunes, played while you're in the badlands
+        self.land = "desert"
         self.boosting = False
         self.queue = []
         self.track = None
@@ -2532,7 +2687,9 @@ class Music:
             path = song_path(song)
             if path.exists():
                 self.waiting.remove(song)
-                (self.boost_songs if song in ROCK_SONGS else self.songs).append((path, song["title"]))
+                pile = (self.boost_songs if song in ROCK_SONGS else
+                        self.badlands_songs if song in BADLANDS_SONGS else self.songs)
+                pile.append((path, song["title"]))
 
     def boost_on(self):
         """Adrenaline: cut straight into a fast guitar song (it loops until the boost ends)."""
@@ -2573,9 +2730,10 @@ class Music:
             self.track.stop()
             self.track = None
         while self.songs:
-            self.queue = [song for song in self.queue if song in self.songs]
+            pool = self.playlist()
+            self.queue = [song for song in self.queue if song in pool]
             if not self.queue:
-                self.queue = self.songs[:]
+                self.queue = pool[:]
                 random.shuffle(self.queue)
                 if len(self.queue) > 1 and self.queue[-1][1] == self.name:   # never the same song twice in a row
                     self.queue.insert(0, self.queue.pop())
@@ -2585,7 +2743,9 @@ class Music:
             except OSError:
                 track = None
             if track is None or track.length() <= 0:        # unreadable file: drop it and try another
-                self.songs.remove(song)
+                for pile in (self.songs, self.badlands_songs):
+                    if song in pile:
+                        pile.remove(song)
                 continue
             self.track, self.name = track, song[1]
             self.level, self.fading_out = 0.0, False
@@ -2615,6 +2775,23 @@ class Music:
             self.track, self.gap = None, 1.0 if self.name in [title for _, title in self.boost_songs] else 0.3
         elif self.track.status() != self.track.PLAYING:        # the song ended: a little quiet, then the next
             self.track, self.gap = None, random.uniform(4.0, 9.0)
+
+    def playlist(self):
+        """The songs for where you are: the oud tunes in the desert, the red-rock tunes in the badlands (your own
+        songs from the music folder play in both)."""
+        own = [song for song in self.songs if song[0].parent == MUSIC_DIR]
+        if self.land == "badlands" and self.badlands_songs:
+            return self.badlands_songs + own
+        return self.songs
+
+    def set_land(self, land):
+        """You crossed into another land: the music changes to match (after a soft fade)."""
+        if land == self.land:
+            return
+        self.land = land
+        self.queue = []
+        if self.track is not None and not self.boosting:
+            self.fading_out = True
 
     def toggle(self):
         self.muted = not self.muted
@@ -5348,6 +5525,10 @@ class Enemy(Entity):
         self.bike_node = None               # motorcycle bandits' bike (see Humanoid)
         self.net_key = ""                   # co-op: its name on both computers (see Horde)
         self.net_goal = None                # co-op guest: where the host last saw it (x, y, z, heading)
+        self.net_vel = (0.0, 0.0)           # ...how fast it was moving then (x, z per second)
+        self.net_time = 0.0                 # ...and when that news arrived
+        self.fogged = False                 # too far off to see (not drawn - see Game.fog_hide)
+        self.idle_dt = 0.0                  # far from everyone, it thinks less often: time saved up till next
         self.legs = []
         self.wings = []
         self.tail = self.attachNewNode("tail")
@@ -5357,6 +5538,10 @@ class Enemy(Entity):
         self.color = color.white
 
     def spawn(self, x, y, z):
+        if self.fogged:                  # (a reused body that was last hidden in the fog)
+            self.fogged = False
+            set_visible(self, True)
+        self.net_goal, self.net_vel = None, (0.0, 0.0)
         self.hp = self.max_hp
         self.dead = False
         self.death_time = 0.0
@@ -5652,6 +5837,7 @@ class Waypoint:
     def __init__(self, x, y, z, colour, world_root, hud_root, textures):
         self.x, self.y, self.z = x, y, z
         self.colour = colour
+        self.net_id = None              # co-op: the same waypoint's name on both computers
         tint = tuple(v / 255 for v in WAYPOINT_COLOURS[colour])
         beam = MeshBuilder()                                   # a tall beam, visible from far across the dunes
         beam.add(cylinder_data(10, 0.35, 0.12, 90.0, False), (*tint, 0.45))
@@ -7532,8 +7718,14 @@ class Game(Entity):
         self.partner_walker = Humanoid("patron", self.textures, 1)
         self.partner_rider = Humanoid("buddy", self.textures)
         self.partner_look = None                 # the outfit your partner picked (their bodies are dressed in it)
+        self.partner_items = held_items(self.partner_walker)   # what they can hold (one shown at a time)
         self.error_shown = 0.0                   # when the "something went wrong" note was last shown
         self.drop_count = 0                      # numbers the things you drop (co-op: shared by name)
+        self.downed = False                      # co-op: knocked down, waiting for your partner to revive you
+        self.down_clock = 0.0
+        self.down_note = 0.0
+        self.waypoint_count = 0                  # numbers your waypoints (co-op: your partner sees them too)
+        self.pending_builds = []                 # (co-op) your partner's building in a land not made here yet
         self.partner_tag = Text(parent=scene, text="PARTNER", billboard=True, origin=(0, 0), scale=1.2,
                                 color=color.rgb32(140, 230, 255), enabled=False)
         self.buddy = Humanoid("buddy", self.textures)    # the biker you can hire at a bar
@@ -7884,6 +8076,8 @@ class Game(Entity):
         self.traders = {}
         self.send_patrons_home()
         self.world = self.desert = World(self.textures, self.static_root, self.fx_root, seed)
+        self.music.set_land("desert")
+        self.pending_builds = []
         self.world.blocks = self.blocks
         self.place_camels(self.world)
         self.apply_environment(0.0)
@@ -8255,13 +8449,21 @@ class Game(Entity):
             p = self.player
             me = {"t": "me", "x": round(p.x, 2), "y": round(p.y, 2), "z": round(p.z, 2),
                   "yaw": round(p.rotation_y, 1), "land": self.world.biome, "safe": self.safe,
-                  "ride": self.riding.kind if self.riding is not None else "", "look": self.picks["outfit"]}
+                  "ride": self.riding.kind if self.riding is not None else "", "look": self.picks["outfit"],
+                  "down": self.downed, "hold": self.held()}
             if self.net_role == "host":
                 me["time"], me["day"] = round(self.day_time, 5), self.day
                 me["storm"] = self.storm.phase
-                me["foes"] = [[e.net_key, round(e.x, 2), round(e.y, 2), round(e.z, 2), round(e.rotation_y),
-                               int(e.dead), int(e.flash > 0), int(e.flash_time > 0), getattr(e, "bike_kind", "") or ""]
-                              for e in self.horde.active if e.kind != "worm"]
+                q = self.partner                          # only the creatures your partner could see (smaller
+                qx, qz = (q["x"], q["z"]) if q is not None else (p.x, p.z)     # messages, so they arrive faster)
+                foes = []
+                for e in self.horde.active:
+                    ex, ez = e.x, e.z
+                    if e.kind != "worm" and abs(ex - qx) < FOG_END and abs(ez - qz) < FOG_END:
+                        foes.append([e.net_key, round(ex, 1), round(e.y, 1), round(ez, 1), round(e.rotation_y),
+                                     int(e.dead), int(e.flash > 0), int(e.flash_time > 0),
+                                     getattr(e, "bike_kind", "") or ""])
+                me["foes"] = foes
             self.net.send(me)
         for message in self.net.poll():
             try:
@@ -8275,7 +8477,18 @@ class Game(Entity):
         if isinstance(message, dict):
             kind = message.get("t")
             if kind == "me":
+                if self.partner is None:                     # they just arrived: show them what's here already
+                    self.share_everything()
+                was_down = self.partner.get("down") if self.partner else False
+                now, last = time.time(), self.partner
+                if last is not None and now - last["at"] > 0.02:     # how fast they're moving (for smooth motion)
+                    span = now - last["at"]
+                    message["vx"] = clamp((message["x"] - last["x"]) / span, -60, 60)
+                    message["vz"] = clamp((message["z"] - last["z"]) / span, -60, 60)
+                message["at"] = now
                 self.partner = message
+                if was_down and not message.get("down"):
+                    self.down_note = 0.0
                 if self.net_role == "guest":
                     self.follow_host(message)
             elif kind == "hit" and self.net_role == "host":
@@ -8307,19 +8520,116 @@ class Game(Entity):
                 self.damage(message["dmg"], message["cause"])
                 if message.get("msg"):
                     self.hud.say(message["msg"], 1.4)
-            elif kind == "block" and message["land"] == self.world.biome:
-                cell = tuple(message["c"])
-                if message["op"] and not self.blocks.taken(cell):
-                    self.blocks.add(cell, message["k"])
-                elif not message["op"]:
-                    self.blocks.remove(cell)
-                self.blocks.rebuild()
+            elif kind in ("block", "door"):
+                self.partner_build(message)
+            elif kind == "wp":
+                self.partner_waypoint(message)
+            elif kind == "builds":                           # (guest, on joining) everything the host built
+                for build in message["list"]:
+                    self.partner_build(build)
+            elif kind == "gift":                             # your partner found a healing bottle nearby
+                self.bottles += message["n"]
+                self.sfx.play("chime", 0.6)
+                self.hud.say("Your partner found a healing bottle - and got one for you too!", 2.5)
+            elif kind == "down":
+                if self.partner is not None:
+                    self.partner["down"] = True
+                if self.downed:                              # both of you down: nobody left to help
+                    self.die(lost=True)
+                else:
+                    self.down_note = 0.0
+                    self.sfx.play("howl", 0.6)
+            elif kind == "revive" and self.downed:
+                self.get_up(50.0, "Your partner pulled you back to your feet! (50 health)")
+            elif kind == "lost":
+                self.net.close()
+                self.net, self.net_role, self.partner = None, None, None
+                self.die(lost=True)
+                return True
             elif kind == "shot" and self.partner is not None:
                 self.play_near(message["gun"], self.partner["x"], self.partner["z"], 0.8, 120)
             elif kind == "bye":
                 self.partner_left()
                 return True
         return False
+
+    def share_everything(self):
+        """Send a newly joined partner every block, door and waypoint you've made (in both lands)."""
+        if self.net_role == "host":
+            builds = self.all_builds()
+            for start in range(0, len(builds), 200):         # in a few parts, so no message gets too big
+                self.net_send({"t": "builds", "list": builds[start:start + 200]})
+        theirs = "guest" if self.net_role == "host" else "host"
+        for land in (self.desert, self.badlands):
+            if land is None:
+                continue
+            marks = self.waypoints if land is self.world else land.waypoints
+            for wp in marks:
+                if wp.net_id is not None and not wp.net_id.startswith(theirs):     # (yours, not theirs)
+                    self.net_send(self.waypoint_message(wp, land.biome))
+
+    def land_named(self, name):
+        return self.desert if name == "desert" else self.badlands
+
+    def partner_build(self, message):
+        """A block or door your partner placed or took away - in whichever land they built it."""
+        land = self.land_named(message["land"])
+        if land is None:                         # (that land isn't made here yet: build it there later)
+            self.pending_builds.append(message)
+            return
+        blocks = land.blocks
+        cell = tuple(message["c"])
+        if message["t"] == "door":
+            door = blocks.doors.get(cell)
+            if message["op"] and door is None and not any(blocks.taken((cell[0], cell[1] + k, cell[2]))
+                                                          for k in range(DOOR_HEIGHT)):
+                blocks.add_door(cell, message["ax"])
+            elif not message["op"] and door is not None:
+                blocks.remove_door(door)
+            return
+        if message["op"] and not blocks.taken(cell):
+            blocks.add(cell, message["k"])
+        elif not message["op"]:
+            blocks.remove(cell)
+        blocks.rebuild()
+
+    def all_builds(self):
+        """(Host) every block and door in both lands, for a partner who just joined."""
+        builds = []
+        for land in (self.desert, self.badlands):
+            if land is None:
+                continue
+            for cell, kind in land.blocks.kinds.items():
+                if cell in land.blocks.cells and cell not in land.blocks.door_cells:
+                    builds.append({"t": "block", "op": 1, "c": list(cell), "k": kind, "land": land.biome})
+            for base, door in land.blocks.doors.items():
+                builds.append({"t": "door", "op": 1, "c": list(base), "ax": door.along_x, "land": land.biome})
+        return builds
+
+    def partner_waypoint(self, message):
+        """Your partner's waypoint: shown on your compass and in the world, just like yours."""
+        land = self.land_named(message["land"])
+        if land is None:                         # (that land isn't made here yet: place it there later)
+            self.pending_builds.append(message)
+            return
+        here = land is self.world
+        marks = self.waypoints if here else land.waypoints
+        if not message["op"]:
+            for wp in marks[:]:
+                if wp.net_id == message["id"]:
+                    wp.remove()
+                    marks.remove(wp)
+            return
+        if len(marks) >= MAX_WAYPOINTS:
+            marks.pop(0).remove()
+        used = {wp.colour for wp in marks}
+        colour = next((k for k in range(MAX_WAYPOINTS) if k not in used), 0)
+        wp = Waypoint(message["x"], message["y"], message["z"], colour, self.fx_root, self.hud.root, self.textures)
+        wp.net_id = message["id"]
+        wp.show(here)
+        marks.append(wp)
+        if here:
+            self.hud.say("Your partner placed a waypoint - it's on your compass.", 2)
 
     def partner_left(self):
         self.net.close()
@@ -8354,7 +8664,12 @@ class Game(Entity):
                 if bike and enemy.kind in RIDERS:
                     enemy.set_bike(bike)
             seen.add(key)
-            enemy.net_goal = (x, y, z, yaw)
+            now = time.time()
+            if enemy.net_goal is not None and now - enemy.net_time > 0.02:     # how fast it's moving
+                span = now - enemy.net_time
+                enemy.net_vel = (clamp((x - enemy.net_goal[0]) / span, -40, 40),
+                                 clamp((z - enemy.net_goal[2]) / span, -40, 40))
+            enemy.net_goal, enemy.net_time = (x, y, z, yaw), now
             if dead and not enemy.dead:
                 enemy.hurt(enemy.hp + 100)                  # falls over, just as it did at the host's
             if flash:
@@ -8368,6 +8683,8 @@ class Game(Entity):
 
     def mirror_creatures(self, dt):
         """(Guest) glide each of the host's creatures towards where the host last saw it."""
+        now = time.time()
+        px, pz = self.player.x, self.player.z
         for enemy in self.mirror.values():
             enemy.t += dt
             if enemy.flash > 0:
@@ -8381,13 +8698,19 @@ class Game(Entity):
             if enemy.dead or enemy.net_goal is None:
                 continue
             x, y, z, yaw = enemy.net_goal
-            follow = min(1.0, dt * 10)
-            moved = math.hypot(x - enemy.x, z - enemy.z)
-            enemy.x += (x - enemy.x) * follow
-            enemy.y += (y - enemy.y) * follow
-            enemy.z += (z - enemy.z) * follow
+            ahead = min(now - enemy.net_time, 0.25)          # carry on where it was heading (smooth, not jerky)
+            x, z = x + enemy.net_vel[0] * ahead, z + enemy.net_vel[1] * ahead
+            ex, ez = enemy.x, enemy.z
+            gap = math.hypot(ex - px, ez - pz)
+            self.fog_hide(enemy, gap)
+            if gap > 90:                                     # far off: just put it there, no animating
+                enemy.position = (x, y, z)
+                continue
+            follow = min(1.0, dt * 12)
+            moving = abs(enemy.net_vel[0]) + abs(enemy.net_vel[1]) > 0.3
+            enemy.position = (ex + (x - ex) * follow, enemy.y + (y - enemy.y) * follow, ez + (z - ez) * follow)
             enemy.rotation_y += ((yaw - enemy.rotation_y + 180) % 360 - 180) * follow
-            enemy.animate_body(14 if moved > 0.05 else 0)
+            enemy.animate_body(14 if moving else 0)
 
     def partner_hit(self, message):
         """(Host) your partner hit one of the creatures."""
@@ -8427,8 +8750,8 @@ class Game(Entity):
     def partner_spot(self):
         """(Host) where your partner is, if they're alive in this same land."""
         q = self.partner
-        if not self.coop() or q is None or q["land"] != self.world.biome:
-            return None
+        if not self.coop() or q is None or q["land"] != self.world.biome or q.get("down"):
+            return None                          # (creatures leave a downed partner alone)
         return q["x"], q["y"], q["z"]
 
     def dress_partner(self, look):
@@ -8439,6 +8762,21 @@ class Game(Entity):
         self.partner_walker = Humanoid("patron", self.textures, variant)
         self.partner_rider = Humanoid("buddy", self.textures, variant)
         self.partner_look = look
+        self.partner_items = held_items(self.partner_walker)
+
+    def pose_partner(self, body, hold):
+        """Your partner holds what they really have in hand: the gun aimed, the blade ready, an item carried."""
+        for name, node in self.partner_items.items():
+            set_visible(node, name == hold)
+        for shoulder, side in body.arms:
+            if hold == "rifle":                  # both hands on the rifle, raised to the shoulder
+                shoulder.setHpr(*((18, 78, 0) if side == 1 else (-38, 88, 0)))
+            elif side == 1 and hold == "pistol":
+                shoulder.setHpr(6, 84, 0)        # revolver aimed straight out
+            elif side == 1 and hold == "blade":
+                shoulder.setHpr(10, 55, 0)       # blade held ready
+            elif side == 1 and hold in ("blocks", "flask", "bottle", "door", "bed"):
+                shoulder.setHpr(0, 40, 0)        # carried in front
 
     def show_partner(self, dt=0.0):
         """Your partner, drawn walking - or riding - where they really are, with a name tag over them."""
@@ -8461,35 +8799,96 @@ class Game(Entity):
             # the rider sits at a horse's saddle height: on a taller camel, raise him and sink the camel to match
             lift = MOUNTS[q["ride"]]["seat"] - MOUNTS["horse"]["seat"] if q["ride"] in MOUNTS else 0.0
             rider.bike_node.setY(-lift)
-        follow = min(1.0, dt * 12)
-        moved = math.hypot(q["x"] - body.x, q["z"] - body.z)
-        if moved > 30:                                   # (just appeared, or travelled): jump there
-            body.position = (q["x"], q["y"] + lift, q["z"])
+        follow = min(1.0, dt * 14)
+        ahead = min(time.time() - q.get("at", 0.0), 0.25)       # carry on the way they were going: smooth, even
+        tx = q["x"] + q.get("vx", 0.0) * ahead                  # when updates come in bunches over the internet
+        tz = q["z"] + q.get("vz", 0.0) * ahead
+        bx, by, bz = body.x, body.y, body.z
+        if math.hypot(tx - bx, tz - bz) > 30:                   # (just appeared, or travelled): jump there
+            body.position = (tx, q["y"] + lift, tz)
         else:
-            body.x += (q["x"] - body.x) * follow
-            body.y += (q["y"] + lift - body.y) * follow
-            body.z += (q["z"] - body.z) * follow
+            body.position = (bx + (tx - bx) * follow, by + (q["y"] + lift - by) * follow, bz + (tz - bz) * follow)
         body.rotation_y = q["yaw"]
         body.t += dt
-        body.animate_body(12 if moved > 0.04 else 0)
+        moving = abs(q.get("vx", 0.0)) + abs(q.get("vz", 0.0)) > 0.3
+        body.animate_body(12 if moving else 0)
+        if not riding:
+            self.pose_partner(body, q.get("hold"))
         self.partner_tag.position = (body.x, body.y + (2.9 if riding else 2.3), body.z)
 
-    def coop_respawn(self):
-        """In co-op nobody is lost to the sands for good: your partner drags you back to your feet."""
-        p = self.player
+    def go_down(self):
+        """Co-op: at 0 health you don't die - you go down. Your partner has BLEED_OUT seconds to reach you
+        (within REVIVE_REACH metres) and press H. If you both go down, you're both lost to the sands."""
+        if self.partner is not None and self.partner.get("down"):
+            self.die(lost=True)
+            return
         if self.riding is not None:
             self.dismount()
-        spot = self.partner_spot() if self.net_role == "host" else (
-            (self.partner["x"], self.partner["y"], self.partner["z"])
-            if self.partner is not None and self.partner["land"] == self.world.biome else None)
-        if spot is not None:
-            p.x, p.z = spot[0] + 1.5, spot[2]
-            p.y = self.floor_at(p.x, p.z, spot[1] + 1.0, 0.3)
-        self.health, self.water, self.sunburn = 60.0, max(self.water, 50.0), 0.0
+        self.downed, self.down_clock, self.down_note = True, BLEED_OUT, 0.0
+        self.health, self.vy, self.aiming = 0.0, 0.0, False
+        self.head.rotation_z, self.head.y = 70.0, 0.45          # you slump into the sand
+        set_visible(self.view, False)
+        self.sfx.play("hurt", 1.0)
+        self.net_send({"t": "down"})
+
+    def down_tick(self, dt):
+        """Lying in the sand, waiting for your partner (or bleeding out)."""
+        self.down_clock -= dt
+        self.down_note -= dt
+        if self.down_note <= 0:
+            self.down_note = 1.0
+            self.hud.say("You're DOWN! Your partner must get within %d m and press H to revive you.  (%d s)"
+                         % (REVIVE_REACH, max(0, math.ceil(self.down_clock))), 1.2)
+        if self.down_clock <= 0:                 # too long: you crawl back to your partner, weak and robbed
+            self.get_up(25.0, "You crawled back to your partner - but you dropped half your fabrics.")
+            self.fabrics //= 2
+            q = self.partner
+            if q is not None and q["land"] == self.world.biome:
+                p = self.player
+                p.x, p.z = q["x"] + 1.5, q["z"]
+                p.y = self.floor_at(p.x, p.z, q["y"] + 1.0, 0.3)
+
+    def get_up(self, health, message):
+        self.downed = False
+        self.health, self.water, self.sunburn = health, max(self.water, 40.0), 0.0
         self.invulnerable = 3.0
-        self.vy = 0.0
+        self.head.rotation_z, self.head.y = 0.0, 1.75
+        set_visible(self.view, True)
         self.sfx.play("gulp", 0.8)
-        self.hud.say("You went down - your partner got you back on your feet! (60 health)", 4)
+        self.hud.say(message, 4)
+
+    def revive_partner(self):
+        """H: pull your downed partner back to their feet - if you're close enough."""
+        q = self.partner
+        if not self.coop() or q is None or not q.get("down"):
+            return
+        if q["land"] != self.world.biome:
+            self.hud.say("Your partner is down in the %s - you have to get to them!" % q["land"], 2)
+            return
+        d = math.hypot(q["x"] - self.player.x, q["z"] - self.player.z)
+        if d > REVIVE_REACH:
+            self.hud.say("Too far - get within %d m of your partner (you're %d m away)." % (REVIVE_REACH, d), 2)
+            return
+        self.net_send({"t": "revive"})
+        q["down"] = False
+        self.sfx.play("chime", 0.8)
+        self.hud.say("You pulled your partner back to their feet!", 3)
+
+    def partner_down_hint(self, dt):
+        """Keep telling you where your downed partner is until you reach them."""
+        q = self.partner
+        if q is None or not q.get("down") or self.downed:
+            return
+        self.down_note -= dt
+        if self.down_note <= 0:
+            self.down_note = 2.0
+            if q["land"] != self.world.biome:
+                self.hud.say("Your partner is DOWN in the %s - go help them!" % q["land"], 1.8)
+            else:
+                d = math.hypot(q["x"] - self.player.x, q["z"] - self.player.z)
+                self.hud.say("Your partner is DOWN %d m away - get within %d m and press H to revive them!"
+                             % (d, REVIVE_REACH) if d > REVIVE_REACH else
+                             "Press H to revive your partner!", 1.8)
 
     def tend_trader(self, key, role, x, base, z, heading, d, dt):
         """Put a trader of this trade at his post when you come near (and take him away when you leave)."""
@@ -8750,6 +9149,12 @@ class Game(Entity):
                 self.badlands = Badlands(self.textures, self.static_root, self.fx_root, self.desert.seed + 7919)
                 self.badlands.blocks = Blocks(Entity(shader=desert_shader), self.textures)
                 self.place_camp_horses(self.badlands)
+                waiting, self.pending_builds = self.pending_builds, []
+                for build in waiting:                        # (co-op) what your partner already built and marked
+                    if build["t"] == "wp":
+                        self.partner_waypoint(build)
+                    else:
+                        self.partner_build(build)
             self.badlands_door = back
             self.travel(self.badlands, back)
             self.hud.say("You cross the last dunes into the BADLANDS - red rock, hoodoos and old mines.", 5)
@@ -8829,6 +9234,7 @@ class Game(Entity):
             own.y, own.heading = land.ground(own.x, own.z), p.rotation_y
             own.place(tilt=12)
         self.sleep_fade = 1.6                    # the screen fades in from black
+        self.music.set_land(land.biome)          # ...and the music changes to suit the land
         self.apply_environment(self.storm.strength)
 
     def lock_mouse(self, locked):
@@ -8911,6 +9317,11 @@ class Game(Entity):
             self.play_input(key)
 
     def play_input(self, key):
+        if self.downed and key != "escape":      # (co-op) down in the sand: nothing to do but wait for help
+            return
+        if key == "h":                           # co-op: revive your downed partner
+            self.revive_partner()
+            return
         if self.shop_open:                       # at the trader's counter: click to buy, F / Esc to leave
             if key in ("f", "escape", "e", "tab"):
                 self.close_shop()
@@ -9014,20 +9425,33 @@ class Game(Entity):
             bearing = math.degrees(math.atan2(wp.x - p.x, wp.z - p.z))
             off = abs((bearing - p.rotation_y + 180) % 360 - 180)
             if d < 4.0 or (d > 4.0 and off < max(1.5, math.degrees(math.atan2(2.0, d)))):
-                wp.remove()
-                self.waypoints.remove(wp)
+                self.drop_waypoint(wp)
                 self.sfx.play("swap", 0.6)
                 self.hud.say("Waypoint removed.", 1.5)
                 return
         if len(self.waypoints) >= MAX_WAYPOINTS:                  # make room: the oldest one goes
-            self.waypoints.pop(0).remove()
+            self.drop_waypoint(self.waypoints[0])
         used = {wp.colour for wp in self.waypoints}
         colour = next(k for k in range(MAX_WAYPOINTS) if k not in used)
         x, y, z = self.aim_point()
-        self.waypoints.append(Waypoint(x, y, z, colour, self.fx_root, self.hud.root, self.textures))
+        wp = Waypoint(x, y, z, colour, self.fx_root, self.hud.root, self.textures)
+        self.waypoint_count += 1
+        wp.net_id = "%s-wp%d" % (self.net_role or "solo", self.waypoint_count)
+        self.waypoints.append(wp)
+        self.net_send(self.waypoint_message(wp, self.world.biome))      # your partner sees it too
         self.sfx.play("chime", 0.5)
         self.hud.say("Waypoint placed %d m away - it stays on your compass. Middle-click it again to remove."
                      % round(math.hypot(x - p.x, z - p.z)), 2.5)
+
+    def drop_waypoint(self, wp):
+        wp.remove()
+        self.waypoints.remove(wp)
+        self.net_send({"t": "wp", "op": 0, "id": wp.net_id, "land": self.world.biome})
+
+    @staticmethod
+    def waypoint_message(wp, land):
+        return {"t": "wp", "op": 1, "id": wp.net_id, "x": round(wp.x, 2), "y": round(wp.y, 2), "z": round(wp.z, 2),
+                "land": land}
 
     def play_near(self, name, x, z, volume=0.8, reach=60.0):
         """Play a sound that happens somewhere in the world: quieter the further away it is."""
@@ -9435,6 +9859,7 @@ class Game(Entity):
         if not ok:
             return
         self.blocks.add_door(cell, along_x)
+        self.net_send({"t": "door", "op": 1, "c": list(cell), "ax": along_x, "land": self.world.biome})
         self.door_count -= 1
         self.cooldown = 0.3
         self.sfx.play("place", 0.8)
@@ -9447,6 +9872,7 @@ class Game(Entity):
         if door is None:
             return
         self.blocks.remove_door(door)
+        self.net_send({"t": "door", "op": 0, "c": list(door.base), "land": self.world.biome})
         self.door_count += 1
         self.sfx.play("break", 0.6)
         self.particles.dust(self.blocks.centre(door.base), 8)
@@ -9822,8 +10248,12 @@ class Game(Entity):
         self.stream_clock -= dt
         self.world.stream(self.player.x, self.player.z, 0, slice_time=0.0 if self.stream_clock > 0 else STREAM_SLICE)
         yaw = self.player.rotation_y
-        self.move(dt)
-        self.check_edge()
+        if self.downed:                          # (co-op) lying in the sand until your partner revives you
+            self.down_tick(dt)
+        else:
+            self.move(dt)
+            self.check_edge()
+            self.partner_down_hint(dt)
         walking = self.riding is None and self.grounded and any(held_keys[k] for k in "wasd")
         if walking:
             pace = 1.5 if self.sprinting else 1.0
@@ -10377,7 +10807,7 @@ class Game(Entity):
                 return False
             self.net_send({"t": "hurt", "dmg": round(amount, 2), "cause": cause, "msg": message})
             return True
-        if self.safe:
+        if self.safe or self.downed:             # (a downed player isn't finished off - their partner may come)
             return False
         self.damage(amount, cause)
         if message:
@@ -10424,12 +10854,19 @@ class Game(Entity):
         if self.health <= 0:
             self.die()
 
-    def die(self):
+    def die(self, lost=False):
         if self.state != "play":
             return
-        if self.coop():                          # with a partner, you're helped back up instead of lost
-            self.coop_respawn()
+        if self.coop() and not lost:             # with a partner you go down - they can still pull you back up
+            if not self.downed:
+                self.go_down()
             return
+        if self.net is not None:                 # (co-op over: you're both lost to the sands)
+            self.net_send({"t": "lost"})
+            self.net.close()
+            self.net, self.net_role, self.partner = None, None, None
+            self.show_partner()
+        self.downed = False
         self.state = "dead"
         self.close_inventory()
         self.close_shop()
@@ -10771,20 +11208,38 @@ class Game(Entity):
                 self.horde.release(enemy)
                 continue
             enemy.cool = max(0.0, enemy.cool - dt)
+            self.fog_hide(enemy, dist)
+            step = dt
+            if min(dist, far) > AI_NEAR and not enemy.boss and enemy.kind not in ("roc", "worm"):
+                enemy.idle_dt += dt              # far from both of you: think 10 times a second, not every frame
+                if enemy.idle_dt < 0.1:
+                    continue
+                step, enemy.idle_dt = enemy.idle_dt, 0.0
             if far < dist:                       # co-op: your partner is closer - it goes after them instead
                 home = (p.x, p.y, p.z)
                 p.x, p.y, p.z = buddy
                 self.proxy = True
                 self.invulnerable, self.partner_invul = self.partner_invul, self.invulnerable
                 try:
-                    self.act(enemy, dt, far)
+                    self.act(enemy, step, far)
                 finally:
                     self.invulnerable, self.partner_invul = self.partner_invul, self.invulnerable
                     self.proxy = False
                     p.x, p.y, p.z = home
             else:
-                self.act(enemy, dt, dist)
+                self.act(enemy, step, dist)
         self.separate()
+
+    @staticmethod
+    def fog_hide(enemy, dist):
+        """Don't draw a creature lost in the fog (co-op: the ones round a far-off partner) - it saves a lot of
+        drawing. It still moves and fights; it shows again as soon as it comes near enough to be seen."""
+        if enemy.kind == "worm":
+            return
+        hide = dist > FOG_END + 15
+        if hide != enemy.fogged:
+            enemy.fogged = hide
+            set_visible(enemy, not hide)
 
     def act(self, enemy, dt, dist):
         """One creature's move this frame (towards self.player - or your partner, see enemies)."""
@@ -10802,13 +11257,15 @@ class Game(Entity):
     def separate(self):
         """Every creature has a solid body: they bump into each other (and you) instead of overlapping."""
         p = self.player
-        alive = [e for e in self.horde.active if not e.dead and e.kind != "worm"]
+        px, py, pz = p.x, p.y, p.z
+        # read every position once (ursina's x / z properties are slow when asked thousands of times a frame)
+        alive = [[e, e.x, e.z, e.body, e.flying] for e in self.horde.active if not e.dead and e.kind != "worm"]
         for i, a in enumerate(alive):
             for b in alive[i + 1:]:
-                if a.flying != b.flying:
+                if a[4] != b[4]:
                     continue
-                dx, dz = b.x - a.x, b.z - a.z
-                reach = a.body + b.body
+                dx, dz = b[1] - a[1], b[2] - a[2]
+                reach = a[3] + b[3]
                 if abs(dx) >= reach or abs(dz) >= reach:
                     continue
                 d = math.hypot(dx, dz)
@@ -10818,14 +11275,15 @@ class Game(Entity):
                     angle = random.uniform(0, 2 * math.pi)
                     dx, dz, d = math.cos(angle), math.sin(angle), 1.0
                 push = (reach - min(d, reach)) / 2
-                self.nudge(a, -dx / d * push, -dz / d * push)
-                self.nudge(b, dx / d * push, dz / d * push)
-            if not a.flying:
-                dx, dz = a.x - p.x, a.z - p.z
-                reach = a.body + 0.4
+                self.nudge(a[0], -dx / d * push, -dz / d * push)
+                self.nudge(b[0], dx / d * push, dz / d * push)
+                a[1], a[2], b[1], b[2] = a[0].x, a[0].z, b[0].x, b[0].z
+            if not a[4]:
+                dx, dz = a[1] - px, a[2] - pz
+                reach = a[3] + 0.4
                 d = math.hypot(dx, dz)
-                if 1e-3 < d < reach and abs(a.y - p.y) < 1.8:
-                    self.nudge(a, dx / d * (reach - d), dz / d * (reach - d))
+                if 1e-3 < d < reach and abs(a[0].y - py) < 1.8:
+                    self.nudge(a[0], dx / d * (reach - d), dz / d * (reach - d))
 
     def nudge(self, enemy, dx, dz):
         if enemy.perched:                        # don't shove archers off their roofs and towers
@@ -11318,6 +11776,15 @@ class Game(Entity):
         else:
             self.bottles += 1
             self.hud.say("A healing bottle!")
+            self.share_bottles(1)
+
+    def share_bottles(self, count):
+        """Co-op: a healing bottle you find also gets your partner one - if they're close by."""
+        q = self.partner
+        if self.coop() and q is not None and q["land"] == self.world.biome and not q.get("down") \
+                and math.hypot(q["x"] - self.player.x, q["z"] - self.player.z) < GIFT_REACH:
+            self.net_send({"t": "gift", "n": count})
+            self.hud.say("Your partner is close by - they got a healing bottle too!", 2)
 
     def open_chest(self, chest):
         chest.opened = True
@@ -11330,6 +11797,8 @@ class Game(Entity):
         self.add_blocks(loot["blocks"] * 2)              # blocks are small now, so loot gives twice as many
         self.door_count += loot["doors"]
         self.bottles += loot["bottles"]
+        if loot["bottles"]:
+            self.share_bottles(loot["bottles"])
         self.ammo["pistol"][1] += loot["pistol"]
         self.ammo["rifle"][1] += loot["rifle"]
         self.flask = min(FLASK_MAX, self.flask + loot["flask"])
