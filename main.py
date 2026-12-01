@@ -88,6 +88,7 @@ from ursina import (Ursina, Entity, Text, Vec2, Vec3, Vec4, color, camera, windo
 import json                                                              # noqa: E402
 import queue                                                             # noqa: E402
 import socket                                                            # noqa: E402
+import traceback                                                         # noqa: E402
 from ursina.shaders.unlit_shader import unlit_shader                     # noqa: E402
 from panda3d.core import (SamplerState, TransparencyAttrib, ColorBlendAttrib, WindowProperties,  # noqa: E402
                           NodePath, DepthOffsetAttrib, GeomVertexArrayFormat,
@@ -626,9 +627,11 @@ class Net:
                 buffer += data
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
-                    if line:
+                    try:
                         self.inbox.put(json.loads(line))
-        except (OSError, ValueError):
+                    except ValueError:
+                        continue                         # (a garbled line - skip just that one)
+        except OSError:
             pass
         self.alive = False
         self.inbox.put({"t": "bye"})
@@ -663,65 +666,68 @@ class Net:
 
 RELAY_BROKERS = ("broker.hivemq.com", "broker.emqx.io", "test.mosquitto.org")   # free public MQTT relays
 RELAY_TOPIC = "sandbound/v1/%s/%s"   # room, direction ("h2g" host to guest / "g2h" guest to host)
-RELAY_TIMEOUT = 12.0                 # seconds without a word from your partner before they count as gone
+RELAY_TIMEOUT = 20.0                # seconds without a word from your partner before they count as gone
 
 
 def online_code(room, broker):
     return room[:3] + "-" + room[3:] + str(broker)
 
 
-class Relay:
-    """Online co-op through a free public MQTT relay: both games connect out to it, so no shared network, VPN or
-    port forwarding is needed. A tiny MQTT 3.1.1 client (connect, subscribe, publish, ping) - nothing to install.
-    Same interface as Net: host / join / send / poll / close, alive and error."""
+class RelayLink:
+    """One connection to one public MQTT relay (a tiny MQTT 3.1.1 client: connect, subscribe, publish, ping).
+    It reconnects by itself if the relay drops it, and hands every message it receives to its Relay."""
 
-    def __init__(self):
+    def __init__(self, owner, index):
+        self.owner = owner
+        self.index = index
         self.sock = None
-        self.alive = False               # heard from your partner (and not gone quiet since)
-        self.ready = False               # connected to the relay
-        self.error = None
-        self.code = None                 # (host) the online code, once connected
-        self.inbox = queue.Queue()
+        self.ready = False
+        self.dead = False                # gave up (couldn't connect, or couldn't get back after a drop)
         self.lock = threading.Lock()
-        self.out_topic = self.in_topic = ""
-        self.heard = 0.0
         self.pinged = 0.0
-        self.hello = 0.0
-        self.guest = False
 
-    def host(self):
-        room = "".join(random.choice(CODE_ALPHABET) for _ in range(5))
-        self.out_topic, self.in_topic = RELAY_TOPIC % (room, "h2g"), RELAY_TOPIC % (room, "g2h")
-        threading.Thread(target=self._open, args=(range(len(RELAY_BROKERS)), room), daemon=True).start()
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
 
-    def join(self, room, broker):
-        self.guest = True
-        self.out_topic, self.in_topic = RELAY_TOPIC % (room, "g2h"), RELAY_TOPIC % (room, "h2g")
-        threading.Thread(target=self._open, args=([broker], room), daemon=True).start()
-
-    def _open(self, brokers, room):
-        for index in brokers:
+    def _run(self):
+        while not self.owner.closing:
+            if not any(self._connect() for _ in self._waits()):
+                break
             try:
-                address = socket.getaddrinfo(RELAY_BROKERS[index], 1883, socket.AF_INET, socket.SOCK_STREAM)[0][4]
-                sock = socket.create_connection(address, timeout=8)     # (IPv4: skips slow IPv6 attempts)
-                client = ("sandbound-" + "".join(random.choice("0123456789abcdef") for _ in range(12))).encode()
-                body = b"\x00\x04MQTT\x04\x02\x00\x3c" + len(client).to_bytes(2, "big") + client
-                sock.sendall(b"\x10" + self._length(len(body)) + body)
-                if sock.recv(4)[:1] != b"\x20":
-                    raise OSError("the relay refused the connection")
-                topic = self.in_topic.encode()
-                body = b"\x00\x01" + len(topic).to_bytes(2, "big") + topic + b"\x00"
-                sock.sendall(b"\x82" + self._length(len(body)) + body)
-                sock.settimeout(None)
-            except OSError:
-                continue
-            self.sock = sock
-            self.code = online_code(room, index)
-            self.ready = True
-            self.pinged = time.time()
-            threading.Thread(target=self._read, daemon=True).start()
-            return
-        self.error = "couldn't reach the online relay - check your internet connection"
+                self._read_packets()
+            except (OSError, ValueError):
+                pass
+            self.ready = False
+        self.ready = False
+        self.dead = True
+
+    @staticmethod
+    def _waits():
+        for pause in (0.0, 0.5, 1.0, 2.0, 4.0):
+            time.sleep(pause)
+            yield pause
+
+    def _connect(self):
+        if self.owner.closing:
+            return False
+        try:
+            address = socket.getaddrinfo(RELAY_BROKERS[self.index], 1883, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+            sock = socket.create_connection(address, timeout=6)     # (IPv4: skips slow IPv6 attempts)
+            client = ("sandbound-" + "".join(random.choice("0123456789abcdef") for _ in range(12))).encode()
+            body = b"\x00\x04MQTT\x04\x02\x00\x3c" + len(client).to_bytes(2, "big") + client
+            sock.sendall(b"\x10" + self._length(len(body)) + body)
+            if sock.recv(4)[:1] != b"\x20":
+                raise OSError("the relay refused the connection")
+            topic = self.owner.in_topic.encode()
+            body = b"\x00\x01" + len(topic).to_bytes(2, "big") + topic + b"\x00"
+            sock.sendall(b"\x82" + self._length(len(body)) + body)
+            sock.settimeout(None)
+        except OSError:
+            return False
+        self.sock = sock
+        self.pinged = time.time()
+        self.ready = True
+        return True
 
     @staticmethod
     def _length(n):
@@ -741,61 +747,167 @@ class Relay:
             data += chunk
         return data
 
-    def _read(self):
-        try:
+    def _read_packets(self):
+        while True:
+            kind = self._recv_exact(1)[0] >> 4
+            length, shift = 0, 0
             while True:
-                kind = self._recv_exact(1)[0] >> 4
-                length, shift = 0, 0
-                while True:
-                    byte = self._recv_exact(1)[0]
-                    length += (byte & 0x7F) << shift
-                    shift += 7
-                    if not byte & 0x80:
-                        break
-                body = self._recv_exact(length) if length else b""
-                if kind == 3:                                    # PUBLISH: a message from your partner
-                    topic_len = int.from_bytes(body[:2], "big")
+                byte = self._recv_exact(1)[0]
+                length += (byte & 0x7F) << shift
+                shift += 7
+                if not byte & 0x80:
+                    break
+            body = self._recv_exact(length) if length else b""
+            if kind == 3:                                        # PUBLISH: a message from your partner
+                topic_len = int.from_bytes(body[:2], "big")
+                try:
                     message = json.loads(body[2 + topic_len:])
-                    self.heard = time.time()
-                    self.alive = True
-                    self.inbox.put(message)
-        except (OSError, ValueError):
-            pass
-        self.ready = False
-        if self.alive:
-            self.alive = False
-            self.inbox.put({"t": "bye"})
-        elif not self.error:
-            self.error = "lost the connection to the online relay"
+                except ValueError:
+                    continue                                     # (garbled - skip just this one)
+                if isinstance(message, dict):
+                    self.owner.receive(message)
 
-    def _publish(self, payload):
-        topic = self.out_topic.encode()
+    def publish(self, payload):
+        topic = self.owner.out_topic.encode()
         body = len(topic).to_bytes(2, "big") + topic + payload
         with self.lock:
             try:
                 self.sock.sendall(b"\x30" + self._length(len(body)) + body)
-            except OSError:
+            except (OSError, AttributeError):
                 self.ready = False
 
-    def send(self, message):
-        if self.ready:
-            self._publish(json.dumps(message, separators=(",", ":")).encode())
-
-    def poll(self):
-        now = time.time()
-        if self.ready and now - self.pinged > 20:              # keep the relay connection open
+    def ping(self, now):
+        if self.ready and now - self.pinged > 20:                # keep the connection open
             self.pinged = now
             with self.lock:
                 try:
                     self.sock.sendall(b"\xc0\x00")
                 except OSError:
                     self.ready = False
+
+    def close(self):
+        with self.lock:
+            try:
+                if self.sock is not None:
+                    self.sock.sendall(b"\xe0\x00")               # DISCONNECT
+                    self.sock.close()
+            except OSError:
+                pass
+        self.ready = False
+
+
+class Relay:
+    """Online co-op through free public MQTT relays: both games connect out to them, so no shared network, VPN or
+    port forwarding is needed. Free relays are not always reliable, so we connect to ALL of them and listen on all;
+    we send through one, and if your partner stops confirming what we send, we switch to the next. A dropped
+    connection reconnects by itself. Same interface as Net: host / join / send / poll / close, alive and error."""
+
+    SWITCH_AFTER = 2.5                   # seconds without your partner confirming our messages -> try another relay
+
+    def __init__(self):
+        self.links = []
+        self.current = 0                 # the relay we send through
+        self.alive = False               # heard from your partner (and not gone quiet since)
+        self.error = None
+        self.code = None                 # (host) the online code, once a relay is reached
+        self.room = ""
+        self.inbox = queue.Queue()
+        self.out_topic = self.in_topic = ""
+        self.heard = 0.0                 # when we last heard from your partner
+        self.seq = 0                     # numbers on our messages...
+        self.partner_seq = 0             # ...the newest one your partner sent us...
+        self.acked = 0                   # ...and the newest of ours they confirmed
+        self.acked_at = 0.0
+        self.seen = set()                # message numbers already received (copies come through several relays)
+        self.seen_lock = threading.Lock()
+        self.switched = 0.0
+        self.hello = 0.0
+        self.guest = False
+        self.closing = False
+        self.started = 0.0
+
+    def host(self):
+        self.room = "".join(random.choice(CODE_ALPHABET) for _ in range(5))
+        self.out_topic, self.in_topic = RELAY_TOPIC % (self.room, "h2g"), RELAY_TOPIC % (self.room, "g2h")
+        self._start()
+
+    def join(self, room, _broker=0):
+        self.guest = True
+        self.room = room
+        self.out_topic, self.in_topic = RELAY_TOPIC % (room, "g2h"), RELAY_TOPIC % (room, "h2g")
+        self._start()
+
+    def _start(self):
+        self.started = time.time()
+        self.links = [RelayLink(self, k) for k in range(len(RELAY_BROKERS))]
+        for link in self.links:
+            link.start()
+
+    @property
+    def ready(self):
+        return any(link.ready for link in self.links)
+
+    def receive(self, message):
+        """(Called from the link threads.) A message from your partner, through any relay."""
+        seq, ack = message.pop("q", None), message.pop("k", None)
+        if seq is not None:
+            with self.seen_lock:
+                if seq in self.seen or (seq <= self.partner_seq and message.get("t") == "me"):
+                    return                                       # (a copy through another relay, or a stale position)
+                self.seen.add(seq)
+                if len(self.seen) > 2000:
+                    self.seen = {s for s in self.seen if s > seq - 1000}
+                self.partner_seq = max(self.partner_seq, seq)
+        if ack is not None and ack > self.acked:
+            self.acked, self.acked_at = ack, time.time()
+        self.heard = time.time()
+        self.alive = True
+        self.inbox.put(message)
+
+    def send(self, message):
+        if self.closing:
+            return
+        links = self.links
+        if not links[self.current].ready:                       # our relay is down: use one that's up
+            for step in range(1, len(links) + 1):
+                if links[(self.current + step) % len(links)].ready:
+                    self.current = (self.current + step) % len(links)
+                    break
+            else:
+                return
+        self.seq += 1
+        message = dict(message, q=self.seq, k=self.partner_seq)
+        payload = json.dumps(message, separators=(",", ":")).encode()
+        if message.get("t") == "me":                             # the steady stream: through one relay
+            links[self.current].publish(payload)
+        else:                                                    # a hit, a block, a kill...: through every relay,
+            for link in links:                                   # so it gets there even if one relay is failing
+                if link.ready:
+                    link.publish(payload)
+
+    def poll(self):
+        now = time.time()
+        for link in self.links:
+            link.ping(now)
+        if self.room and self.code is None and self.ready:
+            self.code = online_code(self.room, 0)
+        if self.links and all(link.dead for link in self.links) and not self.error:
+            self.error = "couldn't reach the online relays - check your internet connection"
         if self.guest and self.ready and not self.alive and now - self.hello > 1.0:
             self.hello = now                                     # knock until the host answers
+            if now - self.switched > 2.0:                        # (through each relay in turn)
+                self.switched = now
+                self.current = (self.current + 1) % len(self.links)
             self.send({"t": "hello"})
-        if self.alive and now - self.heard > RELAY_TIMEOUT:      # your partner went quiet: gone
-            self.alive = False
-            self.inbox.put({"t": "bye"})
+        if self.alive:
+            behind = now - max(self.acked_at, self.started)
+            if behind > self.SWITCH_AFTER and now - self.switched > self.SWITCH_AFTER:
+                self.switched = now                              # they're not getting ours: try the next relay
+                self.current = (self.current + 1) % len(self.links)
+                self.acked_at = now
+            if now - self.heard > RELAY_TIMEOUT:                 # your partner went quiet: gone
+                self.alive = False
+                self.inbox.put({"t": "bye"})
         messages = []
         while True:
             try:
@@ -804,14 +916,12 @@ class Relay:
                 return messages
 
     def close(self):
-        if self.sock is not None:
-            try:
-                self.send({"t": "bye"})
-                self.sock.sendall(b"\xe0\x00")                   # DISCONNECT
-                self.sock.close()
-            except OSError:
-                pass
-        self.ready = self.alive = False
+        if self.ready:
+            self.send({"t": "bye"})
+        self.closing = True
+        for link in self.links:
+            link.close()
+        self.alive = False
 
 
 def quiet_entities():
@@ -3085,6 +3195,7 @@ class Pickup:
         self.block = None
         self.amount = 0
         self.delay = 0.0        # can't be picked up again until this old
+        self.net_id = None      # co-op: dropped things are shared - the same name on both computers
 
 
 class Chest:
@@ -5714,6 +5825,9 @@ class Humanoid(Enemy):
             look = self.NATIVE_LOOKS[variant % len(self.NATIVE_LOOKS)]
             style["robe"], style["skin"] = look[0], look[3]
             self.beads = look[1], look[2]
+        elif kind in ("patron", "buddy") and variant >= 100:      # co-op: your partner, in the outfit they picked
+            look = OUTFITS[list(OUTFITS)[(variant - 100) % len(OUTFITS)]]
+            style["robe"], style["wrap"], style["skin"] = look["shirt"], look["boots"], look["skin"]
         elif kind == "patron":
             style["robe"], style["wrap"], style["skin"] = self.PATRON_LOOKS[variant % len(self.PATRON_LOOKS)]
         self.role = ROLE_NAMES[variant % len(ROLE_NAMES)] if kind == "trader" else None   # what a trader sells
@@ -5745,10 +5859,16 @@ class Humanoid(Enemy):
         body.box((0, 0.98, 0), (0.42, 0.08, 0.26), dark)                        # belt
         body.box((0, 0.98, 0.135), (0.08, 0.06, 0.02), (0.78, 0.62, 0.3))       # buckle
         body.tube((0, 1.48, 0), (0, 1.62, 0), 0.075, 0.07, skin, 8)            # neck
-        body.ball((0, 1.76, 0), (0.25, 0.28, 0.26), skin)                       # skull
-        body.ball((0, 1.68, 0.03), (0.2, 0.14, 0.21), skin)                     # jaw
-        body.box((0, 1.74, 0.13), (0.045, 0.07, 0.05), mix(skin, (0, 0, 0), 0.08), rot=(-15, 0, 0))   # nose
-        body.box((0, 1.805, 0.115), (0.19, 0.03, 0.04), shade)                  # brow
+        # one smooth, slightly rounded head - a friendly stylized face (see the eyes below), no sharp jaw or brow
+        body.ball((0, 1.755, 0), (0.25, 0.28, 0.255), skin)                     # head
+        body.ball((0, 1.7, 0.012), (0.21, 0.17, 0.22), skin)                    # soft cheeks and chin
+        if not ghoul:
+            body.ball((0, 1.738, 0.121), (0.03, 0.026, 0.024), mix(skin, (0.4, 0.15, 0.1), 0.08))   # small nose
+            body.box((0, 1.698, 0.118), (0.042, 0.007, 0.008), mix(skin, (0.25, 0.08, 0.06), 0.55))  # mouth
+            for s in (-1, 1):                                                    # thin eyebrows, a little raised
+                body.box((0.055 * s, 1.812, 0.118), (0.045, 0.01, 0.01), mix(shade, (0.1, 0.07, 0.05), 0.6),
+                         rot=(0, 0, -8 * s))
+                body.ball((0.075 * s, 1.715, 0.108), (0.04, 0.025, 0.012), mix(skin, (0.85, 0.35, 0.3), 0.12))
         for s in (-1, 1):
             body.ball((0.128 * s, 1.76, 0), (0.04, 0.065, 0.045), skin)         # ears
         if kind == "gunman":                                                     # a bandolier of rifle rounds
@@ -5798,7 +5918,8 @@ class Humanoid(Enemy):
             else:                                                                # a bowler
                 body.cylinder((0, 1.86, 0), 0.2, 0.03, hat, 12)
                 body.ball((0, 1.92, 0), (0.27, 0.18, 0.27), hat)
-            body.box((0, 1.71, 0.125), (0.13, 0.03, 0.03), (0.22, 0.14, 0.09))  # moustache
+            for s in (-1, 1):                                                    # a curled moustache
+                body.box((0.026 * s, 1.716, 0.118), (0.05, 0.016, 0.014), (0.22, 0.14, 0.09), rot=(0, 0, 14 * s))
             for s in (-1, 1):
                 body.box((0.12 * s, 1.32, 0.13), (0.14, 0.34, 0.02), mix(look["robe"], (0, 0, 0), 0.45))   # vest
             body.box((0, 0.85, 0.15), (0.34, 0.6, 0.02), look["apron"])        # apron
@@ -5841,7 +5962,11 @@ class Humanoid(Enemy):
         body.node(self)
         eyes = MeshBuilder()
         for s in (-1, 1):
-            eyes.box((0.055 * s, 1.775, 0.125), (0.045, 0.022, 0.02), (0.2, 1.0, 0.5) if ghoul else (0.08, 0.05, 0.04))
+            if ghoul:                                     # the dead keep their slit of green glow
+                eyes.box((0.055 * s, 1.775, 0.125), (0.045, 0.022, 0.02), (0.2, 1.0, 0.5))
+            else:                                         # round dark eyes with a glint of light: alive, not staring
+                eyes.ball((0.052 * s, 1.772, 0.112), (0.034, 0.038, 0.02), (0.1, 0.07, 0.06))
+                eyes.ball((0.052 * s + 0.008, 1.781, 0.121), 0.011, (1.0, 1.0, 0.98))
         eye_node = eyes.node(self)
         if ghoul:
             glowing(eye_node, fog=True)
@@ -6924,6 +7049,12 @@ class Hud:
                                        z=-0.02)),
                       ("cave", Entity(parent=self.root, model="quad", texture=textures.cave, y=0.44, scale=0.042,
                                       z=-0.02))]
+        # co-op: your partner on the compass (a bright blue marker with the distance under it)
+        self.partner_icon = Entity(parent=self.root, model="circle", color=color.rgb32(90, 210, 255), y=0.44,
+                                   scale=0.028, z=-0.03, enabled=False)
+        Entity(parent=self.partner_icon, model="circle", color=color.rgb32(20, 40, 60), scale=0.55, z=-0.01)
+        self.partner_label = Text(parent=self.root, text="", origin=(0, 0), y=0.486, scale=0.68,
+                                  color=color.rgb32(140, 225, 255), z=-0.03, enabled=False)
         # boss health bar (top centre, under the compass)
         self.boss_root = Entity(parent=self.root, y=0.30, enabled=False)
         Entity(parent=self.boss_root, model="quad", texture=textures.bar, scale=(0.62, 0.05))
@@ -7330,6 +7461,9 @@ class Game(Entity):
         self.storm_phase = "calm"
         self.partner_walker = Humanoid("patron", self.textures, 1)
         self.partner_rider = Humanoid("buddy", self.textures)
+        self.partner_look = None                 # the outfit your partner picked (their bodies are dressed in it)
+        self.error_shown = 0.0                   # when the "something went wrong" note was last shown
+        self.drop_count = 0                      # numbers the things you drop (co-op: shared by name)
         self.partner_tag = Text(parent=scene, text="PARTNER", billboard=True, origin=(0, 0), scale=1.2,
                                 color=color.rgb32(140, 230, 255), enabled=False)
         self.buddy = Humanoid("buddy", self.textures)    # the biker you can hire at a bar
@@ -8051,7 +8185,7 @@ class Game(Entity):
             p = self.player
             me = {"t": "me", "x": round(p.x, 2), "y": round(p.y, 2), "z": round(p.z, 2),
                   "yaw": round(p.rotation_y, 1), "land": self.world.biome, "safe": self.safe,
-                  "ride": self.riding.kind if self.riding is not None else ""}
+                  "ride": self.riding.kind if self.riding is not None else "", "look": self.picks["outfit"]}
             if self.net_role == "host":
                 me["time"], me["day"] = round(self.day_time, 5), self.day
                 me["storm"] = self.storm.phase
@@ -8060,6 +8194,15 @@ class Game(Entity):
                               for e in self.horde.active if e.kind != "worm"]
             self.net.send(me)
         for message in self.net.poll():
+            try:
+                if self.handle_message(message):
+                    return                               # (your partner left)
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+                self.report_error()                      # a garbled or out-of-date message: skip it, carry on
+
+    def handle_message(self, message):
+        """Act on one message from your partner. Returns True when they've left."""
+        if isinstance(message, dict):
             kind = message.get("t")
             if kind == "me":
                 self.partner = message
@@ -8067,6 +8210,23 @@ class Game(Entity):
                     self.follow_host(message)
             elif kind == "hit" and self.net_role == "host":
                 self.partner_hit(message)
+            elif kind == "hello" and self.net_role == "host":     # they never got our welcome: send it again
+                self.net.send({"t": "welcome", "seed": self.desert.seed})
+            elif kind == "drop" and message["land"] == self.world.biome:     # something your partner dropped
+                drop = self.place_drop(message["item"], message["block"], message["n"], message["x"], message["y"],
+                                       message["z"], 0.3)
+                drop.net_id = message["id"]
+            elif kind == "take":                             # ...and something your partner picked up
+                for drop in self.drops:
+                    if drop.net_id == message["id"] and not drop.taken:
+                        drop.taken = True
+                        set_visible(drop.node, False)
+            elif kind == "mount":                            # the bike your kill left behind
+                x, z = message["x"], message["z"]
+                self.bikes.append(make_mount(self.fx_root, x, self.world.ground(x, z), z, message["h"],
+                                             message["kind"]))
+                what = MOUNTS[message["kind"]]["name"].lower() if message["kind"] in MOUNTS else "motorcycle"
+                self.hud.say("The rider is down - walk to the %s and press F to ride it!" % what, 3)
             elif kind == "killed":
                 self.kills += 1
                 if random.random() < 0.45:
@@ -8088,7 +8248,8 @@ class Game(Entity):
                 self.play_near(message["gun"], self.partner["x"], self.partner["z"], 0.8, 120)
             elif kind == "bye":
                 self.partner_left()
-                return
+                return True
+        return False
 
     def partner_left(self):
         self.net.close()
@@ -8167,9 +8328,18 @@ class Game(Entity):
         aim = Vec3(message["ax"], 0, message["az"])
         self.particles.blood(enemy.centre(), aim, 10, 4)
         if enemy.hurt(message["dmg"]):
+            before = len(self.bikes)
             self.on_kill(enemy, aim)
             self.kills -= 1                              # (it's your partner's kill)
             self.net_send({"t": "killed", "kind": enemy.kind})
+            if len(self.bikes) > before:                 # a rider fell: the bike (or horse) is your partner's
+                mount = self.bikes.pop()
+                for gang in self.gangs:
+                    if mount in gang["bikes"]:
+                        gang["bikes"].remove(mount)
+                self.net_send({"t": "mount", "kind": mount.kind, "x": round(mount.x, 2), "y": round(mount.y, 2),
+                               "z": round(mount.z, 2), "h": round(mount.heading, 1)})
+                mount.remove()
 
     def hit_enemy(self, enemy, damage, aim):
         """Hurt a creature. A guest's hits go to the host, who runs the creatures. Returns True if it died."""
@@ -8190,9 +8360,20 @@ class Game(Entity):
             return None
         return q["x"], q["y"], q["z"]
 
+    def dress_partner(self, look):
+        """Rebuild your partner's two bodies (walking and riding) in the outfit they picked."""
+        variant = 100 + list(OUTFITS).index(look) if look in OUTFITS else 1
+        for old in (self.partner_walker, self.partner_rider):
+            destroy(old)
+        self.partner_walker = Humanoid("patron", self.textures, variant)
+        self.partner_rider = Humanoid("buddy", self.textures, variant)
+        self.partner_look = look
+
     def show_partner(self, dt=0.0):
         """Your partner, drawn walking - or riding - where they really are, with a name tag over them."""
         q = self.partner
+        if q is not None and q.get("look") != self.partner_look:
+            self.dress_partner(q.get("look"))
         visible = q is not None and self.coop() and q["land"] == self.world.biome
         riding = visible and q["ride"] != ""
         walker, rider = self.partner_walker, self.partner_rider
@@ -8202,15 +8383,20 @@ class Game(Entity):
         if not visible:
             return
         body = rider if riding else walker
-        if riding and q["ride"] != rider.bike_kind:
-            rider.set_bike(q["ride"])
+        lift = 0.0
+        if riding:
+            if q["ride"] != rider.bike_kind:
+                rider.set_bike(q["ride"])
+            # the rider sits at a horse's saddle height: on a taller camel, raise him and sink the camel to match
+            lift = MOUNTS[q["ride"]]["seat"] - MOUNTS["horse"]["seat"] if q["ride"] in MOUNTS else 0.0
+            rider.bike_node.setY(-lift)
         follow = min(1.0, dt * 12)
         moved = math.hypot(q["x"] - body.x, q["z"] - body.z)
         if moved > 30:                                   # (just appeared, or travelled): jump there
-            body.position = (q["x"], q["y"], q["z"])
+            body.position = (q["x"], q["y"] + lift, q["z"])
         else:
             body.x += (q["x"] - body.x) * follow
-            body.y += (q["y"] - body.y) * follow
+            body.y += (q["y"] + lift - body.y) * follow
             body.z += (q["z"] - body.z) * follow
         body.rotation_y = q["yaw"]
         body.t += dt
@@ -8506,6 +8692,7 @@ class Game(Entity):
         p = self.player
         bike = self.riding
         self.horde.reset()
+        self.mirror = {}                         # (co-op guest: the host's creatures are shown afresh over there)
         for crowd in self.crowds.values():      # the camp people stay at home in the land you leave
             self.send_home(crowd)
         self.crowds = {}
@@ -8594,7 +8781,36 @@ class Game(Entity):
             camera.fov = fov
 
     # ---- input ---------------------------------------------------------------
+    # noinspection PyBroadException
     def input(self, key):
+        try:
+            self.on_key(key)
+        except Exception:                        # a bug must never close the game: log it and carry on
+            self.report_error()
+
+    # noinspection PyBroadException
+    def update(self):
+        try:
+            self.frame()
+        except Exception:
+            self.report_error()
+
+    def report_error(self):
+        """Something went wrong: write it to crash_log.txt (next to the game) and keep playing."""
+        text = traceback.format_exc()
+        print(text)
+        try:
+            with open(Path(__file__).resolve().parent / "crash_log.txt", "a", encoding="utf-8") as log:
+                log.write("---- %s  (state %s, co-op %s)\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), self.state,
+                                                                   self.net_role, text))
+        except OSError:
+            pass
+        now = time.time()
+        if now - self.error_shown > 15:
+            self.error_shown = now
+            self.hud.say("Oops - something went wrong (saved in crash_log.txt). The game keeps going.", 4)
+
+    def on_key(self, key):
         if key == "f11":
             invoke(self._match_border, delay=0.15)
             return
@@ -8950,12 +9166,20 @@ class Game(Entity):
         ahead = Vec3(p.forward.x, 0, p.forward.z).normalized()
         x, z = p.x + ahead.x * 2.2, p.z + ahead.z * 2.2
         y = self.floor_at(x, z, p.y + 0.6, 0.2)
+        drop = self.place_drop(item, kind, amount, x, y, z, 1.5)
+        self.drop_count += 1
+        drop.net_id = "%s%d" % (self.net_role or "solo", self.drop_count)
+        self.net_send({"t": "drop", "id": drop.net_id, "item": item, "block": kind, "n": amount, "x": round(x, 2),
+                       "y": round(y, 2), "z": round(z, 2), "land": self.world.biome})    # your partner sees it too
+        self.sfx.play("place", 0.5)
+
+    def place_drop(self, item, kind, amount, x, y, z, delay):
         node = self.drop_node(item, kind)
         node.setPos(x, y, z)
         drop = Pickup("item", node, x, y, z)
-        drop.item, drop.block, drop.amount, drop.delay = item, kind, amount, 1.5
+        drop.item, drop.block, drop.amount, drop.delay = item, kind, amount, delay
         self.drops.append(drop)
-        self.sfx.play("place", 0.5)
+        return drop
 
     @staticmethod
     def _match_border():
@@ -9499,7 +9723,7 @@ class Game(Entity):
         self.beam.setAlphaScale(self.torch_level * dark * (1 - 0.7 * self.storm.strength))
         set_visible(self.beam, True)
 
-    def update(self):
+    def frame(self):
         dt = min(CLOCK.getDt(), 0.05)
         self.music.tick(dt)
         self.update_torch(dt)
@@ -9516,6 +9740,8 @@ class Game(Entity):
             if self.lobby_mode is not None:
                 self.lobby_tick()
             return
+        if self.state == "pause" and self.net is not None:
+            self.net_tick(dt)                    # (co-op: keep the link alive while one of you is paused)
         if self.state != "play":
             return
         self.elapsed += dt
@@ -10200,6 +10426,13 @@ class Game(Entity):
         horde = self.horde
         # never two bands at once: the gang waits for the outlaws to ride off, and the other way round
         free = not self.gangs
+        late = self.day_time > GANG_HOURS[1] + 0.12      # too late in the day: today's band doesn't come at all
+        if late and self.day != self.gang_day:           # (otherwise it rides in at midnight, and tomorrow's
+            self.gang_day = self.day                     # gang right after it - two gangs in one go)
+            self.gang_hour = random.uniform(*GANG_HOURS)
+        if late and self.day != self.outlaw_day:
+            self.outlaw_day = self.day
+            self.outlaw_hour = random.uniform(*GANG_HOURS)
         if free and self.day != self.gang_day and self.day_time >= self.gang_hour and self.elapsed > 70:
             if self.spawn_gang():                # the day's motorcycle gang (once a day, by daylight) - anywhere
                 self.gang_day = self.day
@@ -10974,6 +11207,8 @@ class Game(Entity):
         pickup.taken = True
         set_visible(pickup.node, False)
         self.sfx.play("chime", 0.6)
+        if pickup.net_id is not None:            # co-op: it vanishes from your partner's sand too
+            self.net_send({"t": "take", "id": pickup.net_id})
         if pickup.item is not None:             # something you dropped earlier
             item, amount = pickup.item, pickup.amount
             if item == "blocks":
@@ -11242,6 +11477,20 @@ class Game(Entity):
             set_visible(wp.beam, fade > 0.01)
             wp.glow.setAlphaScale(fade)                        # (and the glow at its foot, so it never blinds you)
             set_visible(wp.glow, fade > 0.01)
+        q = self.partner if self.coop() else None       # co-op: your partner is always on the compass
+        hud.partner_icon.enabled = hud.partner_label.enabled = q is not None
+        if q is not None:
+            if q["land"] == self.world.biome:
+                rel = (math.degrees(math.atan2(q["x"] - p.x, q["z"] - p.z)) - yaw + 180) % 360 - 180
+                ahead = abs(rel) < 95
+                x = rel / 95 * half if ahead else math.copysign(half + 0.01, rel)
+                d = math.hypot(q["x"] - p.x, q["z"] - p.z)
+                label = "partner %s" % (("%d m" % round(d)) if d < 1000 else ("%.1f km" % (d / 1000)))
+            else:                                       # in the other land: shown in the middle, greyed
+                x, ahead, label = 0.0, False, "partner: in the %s" % q["land"]
+            hud.partner_icon.x = hud.partner_label.x = x
+            hud.partner_icon.alpha = 1.0 if ahead else 0.55
+            set_text(hud.partner_label, label)
         if nearest is None:
             set_text(hud.distance, "")
         else:
