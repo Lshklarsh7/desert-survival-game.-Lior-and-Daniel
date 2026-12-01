@@ -19,6 +19,7 @@ Hotbar (keys 1-6 or the mouse wheel)
 Other controls
   W A S D - walk     Mouse - look     Shift - sprint     Space - jump     Ctrl (hold) - crouch
   E - open / close a door             F11 - fullscreen / window     Esc - pause
+  G - fire the rescue flare you find on day 10: a helicopter flies you out and you've beaten the game
 
 The game needs the Ursina 3D engine and Pillow. If they're missing they are
 installed automatically the first time the game starts.
@@ -84,7 +85,8 @@ loadPrcFileData("", "notify-level-prc error\nnotify-level-png error")
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops    # noqa: E402
 from ursina import (Ursina, Entity, Text, Vec2, Vec3, Vec4, color, camera, window,  # noqa: E402
-                    held_keys, scene, Texture, Mesh, Audio, Shader, invoke, Button, curve, destroy, InputField)
+                    held_keys, scene, Texture, Mesh, Audio, Shader, invoke, Button, curve, destroy, InputField,
+                    application)
 import json                                                              # noqa: E402
 import queue                                                             # noqa: E402
 import socket                                                            # noqa: E402
@@ -118,6 +120,19 @@ SHOW_DIST = FOG_END + CHUNK * 0.72   # a chunk whose centre is further than this
 LIMIT = WORLD_HALF - 45     # how far the player may roam
 GRID = 8.0                  # collision grid cell size
 SUNBURN_RATE = 1.1          # sunburn per second in the full midday sun (bad burns start hurting at 60)
+# friendly animals: feed one a healing bottle (right click with the bottle in hand) and it follows you
+PETS = {
+    "rabbit": dict(name="desert rabbit", land="desert", speed=5.5, gap=2.2),
+    "snake": dict(name="snake", land="desert", speed=3.0, gap=2.2),
+    "roadrunner": dict(name="greater roadrunner", land="badlands", speed=6.5, gap=2.5),
+    "coyote": dict(name="coyote", land="badlands", speed=6.0, gap=2.8),
+    "bison": dict(name="bison", land="badlands", speed=3.6, gap=4.5),
+}
+GIVE_UP_TIME = 2.2          # seconds from DIE on the Esc menu to the end
+FLARE_DAY = 10              # live this long and you find a rescue flare: fire it (G) and a helicopter flies you out
+PET_WILD = 4                # wild animals around you at a time (in the land you're in)
+PET_MAX = 4                 # how many can follow you at once
+PET_FEED_REACH = 5.0        # how close you must be to feed one
 FLAT_CELL = 128.0
 BLOCK = 1.0                 # building block size (1 m cubes)
 BLOCK_HP = 4.0
@@ -127,6 +142,94 @@ HAZE = (0.97, 0.82, 0.62)
 STORM_HAZE = (0.70, 0.47, 0.28)
 ZENITH = (0.30, 0.52, 0.86)
 MOUSE_SENS = 0.12           # degrees per pixel
+# the player's own settings (the SETTINGS and SOUND pages of the main menu), kept in settings.json by the game
+SETTINGS_FILE = Path(__file__).resolve().parent / "settings.json"
+SETTINGS = {"mouse": 1.0, "invert": False, "fov": 78, "fullscreen": True, "fps": False, "bob": True, "shake": True,
+            "master": 100, "music": 100, "effects": 100, "ambience": 100}
+# each page's rows: (key, label, lowest, highest, step) - or (key, label) for an on / off switch
+SETTING_ROWS = {
+    "settings": (("mouse", "Mouse sensitivity", 0.25, 3.0, 0.25), ("invert", "Invert mouse up / down"),
+                 ("fov", "Field of view", 60, 100, 2), ("fullscreen", "Fullscreen  (F11)"),
+                 ("fps", "Show FPS and RAM use"), ("bob", "View bobbing when walking"), ("shake", "Screen shake")),
+    "sound": (("master", "Master volume", 0, 100, 10), ("music", "Music", 0, 100, 10),
+              ("effects", "Sound effects", 0, 100, 10), ("ambience", "Wind and crowds", 0, 100, 10)),
+}
+
+
+def load_settings():
+    """Read settings.json (anything missing, broken or out of range keeps its default)."""
+    try:
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(saved, dict):
+        return
+    for rows in SETTING_ROWS.values():
+        for row in rows:
+            key, value = row[0], saved.get(row[0])
+            if len(row) == 2 and isinstance(value, bool):
+                SETTINGS[key] = value
+            elif len(row) == 5 and isinstance(value, (int, float)) and not isinstance(value, bool):
+                SETTINGS[key] = clamp(value, row[2], row[3])
+
+
+def save_settings():
+    try:
+        SETTINGS_FILE.write_text(json.dumps(SETTINGS, indent=1), encoding="utf-8")
+    except OSError as err:
+        print("Could not save the settings:", err)
+
+
+def memory_use():
+    """(bytes of RAM this game is using, bytes of RAM the computer has) - or None if it can't be told."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):              # PROCESS_MEMORY_COUNTERS
+                _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                    (name, ctypes.c_size_t) for name in ("peak", "working", "quota_peak_paged", "quota_paged",
+                                                         "quota_peak_nonpaged", "quota_nonpaged", "pagefile",
+                                                         "peak_pagefile")]
+
+            class Status(ctypes.Structure):                # MEMORYSTATUSEX
+                _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [
+                    (name, ctypes.c_ulonglong) for name in ("total", "free", "total_page", "free_page",
+                                                            "total_virtual", "free_virtual", "free_extended")]
+
+            kernel = ctypes.windll.kernel32
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.K32GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+            kernel.GlobalMemoryStatusEx.argtypes = (ctypes.c_void_p,)
+            counters = Counters()
+            counters.cb = ctypes.sizeof(counters)
+            status = Status()
+            status.length = ctypes.sizeof(status)
+            if (kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+                    and kernel.GlobalMemoryStatusEx(ctypes.byref(status))):
+                return counters.working, status.total
+            return None
+        page = os.sysconf("SC_PAGE_SIZE")
+        total = page * os.sysconf("SC_PHYS_PAGES")
+        with open("/proc/self/statm") as statm:            # (Linux: pages in RAM is the second number)
+            return int(statm.read().split()[1]) * page, total
+    except (OSError, ValueError, AttributeError, IndexError):
+        return None
+
+
+def setting_text(row):
+    """How a setting reads on its page: 'On', '70%', '1.25x' or '84'."""
+    value = SETTINGS[row[0]]
+    if len(row) == 2:
+        return "On" if value else "Off"
+    if row[0] == "mouse":
+        return "%.2fx" % value
+    if row[3] == 100 and row[2] == 0:
+        return "%d%%" % value
+    return "%d" % value
+
+
 CAMP_POS = (8.0, -6.0)
 SLOTS = ["blocks", "flask", "pistol", "rifle", "bottle", "blade"]        # the hotbar
 ITEMS = SLOTS + ["door", "bed"]       # everything you can hold: doors and beds are built from the blocks slot
@@ -374,7 +477,7 @@ SLOT_HINTS = {
     "flask": "Left click: drink     (stand in an oasis to refill)",
     "pistol": "Left click: shoot     R: reload",
     "rifle": "Left click: shoot     Right click: aim     R: reload",
-    "bottle": "Left click: drink to regenerate health",
+    "bottle": "Left click: drink to regenerate health     Right click: feed a friendly animal (it follows you)",
     "door": "Left click: place a door     Right click: pick it up     F: open / close",
     "bed": "Left click at night: sleep until morning (the bed falls apart)     Bosses drop beds",
     "blade": "Left click: slash     Never runs out of ammo",
@@ -1541,36 +1644,6 @@ def parchment(w, h, base=(236, 214, 170)):
     return Image.composite(Image.new("RGB", (w, h), tuple(int(v * 0.55) for v in base)), img, edge)
 
 
-def panel_image(title, lines, footer, title_col=(150, 60, 20), size=(1400, 900)):
-    w, h = size
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    shadow = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(shadow).rounded_rectangle((40, 50, w - 30, h - 20), 40, fill=170)
-    img.paste((0, 0, 0, 255), (0, 0), shadow.filter(ImageFilter.GaussianBlur(18)))
-    paper = parchment(w - 80, h - 80)
-    mask = Image.new("L", paper.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, paper.size[0] - 1, paper.size[1] - 1), 36, fill=255)
-    img.paste(paper, (40, 40), mask)
-    draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((40, 40, w - 41, h - 41), 36, outline=(96, 58, 28), width=6)
-    draw.rounded_rectangle((56, 56, w - 57, h - 57), 28, outline=(176, 130, 80), width=2)
-    for cx, cy in ((84, 84), (w - 84, 84), (84, h - 84), (w - 84, h - 84)):
-        draw.ellipse((cx - 10, cy - 10, cx + 10, cy + 10), fill=(150, 96, 48), outline=(90, 54, 26), width=3)
-    title_size = 110
-    while title_size > 50 and font(title_size, True).getlength(title) > w - 220:
-        title_size -= 4
-    draw_text(draw, (w // 2, 150), title, title_size, title_col, True, "mm", shadow=(255, 240, 200))
-    y = 240
-    for line in lines:
-        text, line_size, col, bold = line if isinstance(line, tuple) else (line, 34, (60, 36, 20), False)
-        if text:
-            draw_text(draw, (w // 2, y), text, line_size, col, bold, "mm")
-        y += int(line_size * 1.45)
-    if footer:
-        draw_text(draw, (w // 2, h - 112), footer, 42, (150, 60, 20), True, "mm")
-    return img
-
-
 def gold_text(img, xy, text, size, anchor="mm", stroke=8, top=(255, 236, 160), bottom=(200, 110, 30)):
     """Big title lettering: a gold gradient with a dark outline and a soft drop shadow."""
     fnt = font(size, True)
@@ -1698,6 +1771,47 @@ def journal_image(w, h, title):
         draw.polygon([tip, right, (rx, ry)], fill=(110, 70, 40, 150))
     draw.ellipse((rx - 8, ry - 8, rx + 8, ry + 8), fill=(150, 34, 22, 200))
     draw_text(draw, (rx, ry - rr - 18), "N", 30, (110, 60, 30, 170), True, "mm")
+    return img
+
+
+def menu_backdrop_image(aspect):
+    """Behind the menus (the game itself stays hidden until you play): a calm desert evening, painted - a deep
+    blue sky warming to amber at the horizon, the first stars, and soft layers of dunes fading into the distance."""
+    w, h = int(720 * aspect), 720
+    rnd = random.Random(11)
+    horizon = int(h * 0.6)
+    top, middle, low = (24, 28, 58), (110, 70, 96), (244, 170, 100)
+
+    def shade(t):
+        c = mix(top, middle, t / 0.55) if t < 0.55 else mix(middle, low, (t - 0.55) / 0.45)
+        return tuple(int(v) for v in c)
+
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 255))
+    draw = ImageDraw.Draw(img)
+    for y in range(h):
+        draw.line([(0, y), (w, y)], fill=shade(min(1.0, y / horizon)) + (255,))
+    for _ in range(170):                                   # the first stars, thinning out towards the glow
+        x, y = rnd.uniform(0, w), rnd.uniform(0, horizon * 0.6) ** 1.0
+        bright = (1 - y / (horizon * 0.6)) * rnd.uniform(0.3, 1.0)
+        r = rnd.choice((0.8, 1.0, 1.0, 1.4))
+        col = tuple(int(v) for v in mix(shade(y / horizon), (255, 246, 230), bright))
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=col + (255,))
+    glow = Image.new("L", (w, h), 0)                       # warm light lingering along the horizon
+    ImageDraw.Draw(glow).ellipse((-w * 0.2, horizon - h * 0.22, w * 1.2, horizon + h * 0.16), fill=120)
+    img.paste((255, 196, 128, 255), (0, 0), glow.filter(ImageFilter.GaussianBlur(60)))
+    layers = ((horizon - 8, 14, (176, 112, 104)), (horizon + 26, 22, (140, 78, 76)),
+              (horizon + 86, 30, (98, 50, 48)), (horizon + 170, 38, (58, 28, 28)))
+    for k, (base, amp, col) in enumerate(layers):           # dunes, far and hazy to near and dark
+        phase, stretch = rnd.uniform(0, 6), rnd.uniform(160, 260) + k * 40
+        pts = [(0, h)]
+        for x in range(0, w + 1, 6):
+            pts.append((x, base - amp * math.sin(x / stretch + phase) - amp * 0.4 * math.sin(x / (stretch * 0.37))))
+        pts.append((w, h))
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).polygon(pts, fill=col + (255,))
+        if k == 0:
+            layer = layer.filter(ImageFilter.GaussianBlur(2))        # the farthest ridge, soft in the haze
+        img.alpha_composite(layer)
     return img
 
 
@@ -2104,10 +2218,23 @@ def make_sounds():
         chirps += [0.0] * int(RATE * rnd.uniform(0.05, 0.18))
     sounds["dawn"] = echo(chirps, 0.12, 0.25)
     sounds["howl"] = echo(sweep(520, 640, 1.6, 0.4, (1.0, 0.25), 0.05, 6, 0.3, 1.2), 0.35, 0.35, 3)
+    # ---- the rescue: a flare whooshing up and bursting, and the helicopter's chopping blades (a seamless loop)
+    sounds["flare"] = soft_clip(layer(sweep(260, 1700, 1.0, 0.35, (1.0, 0.4), attack=0.02, decay=1.5),
+                                      noise(rnd, 1.0, 2.5, 0.5, 0.55),
+                                      [0.0] * int(RATE * 1.1) + thump(0.5, 140, 50, 1.0, 5),
+                                      [0.0] * int(RATE * 1.1) + noise(rnd, 0.6, 6, 0.8, 0.5)), 1.6)
+    count, passes = int(RATE * 2.0), 18                # 9 blade passes a second, a whole number in the loop
+    hiss = noise(rnd, 2.0, 0, 0.7, 0.88)
+    rotor = []
+    for k in range(count):
+        beat = (k * passes / count) % 1.0
+        punch = math.exp(-beat * 7)
+        rotor.append(hiss[k] * (0.25 + 0.75 * punch) + 0.55 * punch * math.sin(2 * math.pi * 68 * beat / 9))
+    sounds["rotor"] = soft_clip(rotor, 1.5)
     return {name: _write_wav(name, samples) for name, samples in sounds.items()}
 
 
-SFX_VERSION = 2            # bump after changing make_sounds, so the cached sound files are made again
+SFX_VERSION = 3           # bump after changing make_sounds, so the cached sound files are made again
 
 
 def cached_sounds():
@@ -2144,12 +2271,14 @@ class Sfx:
     COPIES = {"pistol": 3, "rifle": 2, "hit": 3, "death": 2, "place": 2, "break": 2, "step0": 2, "step1": 2,
               "step2": 2, "step3": 2, "bow": 3,
               "arrow_hit": 3, "whizz": 2, "shout": 2, "hiss": 2, "ricochet": 2, "swap": 2, "coins": 2}
-    LOOPS = ("wind", "murmur")             # these play on and on, louder or softer
+    LOOPS = ("wind", "murmur", "rotor")    # these play on and on, louder or softer
 
     def __init__(self):
         self.clips = {}
         self.turn = {}
         self.looping = set()
+        self.effects = 1.0                 # the sound settings: effects and ambience (wind, crowds) volume
+        self.ambient = 1.0
         try:
             for name, path in cached_sounds().items():
                 self.clips[name] = [Audio(path, autoplay=False, loop=(name in self.LOOPS))
@@ -2160,10 +2289,10 @@ class Sfx:
 
     def play(self, name, volume=0.7):
         clips = self.clips.get(name)
-        if clips:   # several copies let rapid shots overlap instead of cutting each other off
+        if clips and self.effects > 0:   # several copies let rapid shots overlap instead of cutting each other off
             self.turn[name] = (self.turn[name] + 1) % len(clips)
             clip = clips[self.turn[name]]
-            clip.volume = volume
+            clip.volume = volume * self.effects
             clip.play()
 
     def wind(self, volume):
@@ -2174,6 +2303,7 @@ class Sfx:
         clips = self.clips.get(name)
         if not clips:
             return
+        volume *= self.ambient
         clip = clips[0]
         if volume > 0.02 and name not in self.looping:
             clip.play()
@@ -2679,6 +2809,7 @@ class Music:
         self.level = 0.0                 # current volume, fades towards the target
         self.fading_out = False
         self.muted = False
+        self.volume = 1.0                # the sound settings' music volume
         self.gap = 2.0                   # seconds of quiet before the next song
         try:
             MUSIC_DIR.mkdir(exist_ok=True)
@@ -2733,7 +2864,7 @@ class Music:
         self.track, self.name, self.boosting = track, song[1], True
         self.level, self.fading_out = BOOST_VOLUME * 0.7, False        # hits hard straight away
         track.setLoop(True)
-        track.setVolume(0.0 if self.muted else self.level)
+        track.setVolume(0.0 if self.muted else self.level * self.volume)
         track.play()
 
     def rock(self, wanted):
@@ -2794,7 +2925,7 @@ class Music:
         target = 0.0 if (self.muted or self.fading_out) else BOOST_VOLUME if self.boosting else MUSIC_VOLUME
         step = dt / (1.5 if self.fading_out else 0.5 if self.boosting else 3.0)   # fade in, fade out
         self.level = min(target, self.level + step) if self.level < target else max(target, self.level - step)
-        self.track.setVolume(self.level)
+        self.track.setVolume(self.level * self.volume)
         if self.fading_out and self.level <= 0.0:
             self.track.stop()
             self.track, self.gap = None, 1.0 if self.name in [title for _, title in self.boost_songs] else 0.3
@@ -3521,6 +3652,7 @@ class World:
         self.bars = []           # (x, z, quarter turns): saloons with a trader inside
         self.bar_bikes = set()   # bars whose parked motorcycles have been put out already
         self.mounts = []         # animals that live here and stay here (the desert's camels)
+        self.pets = []           # wild friendly animals wandering here (tamed ones are Game.pets)
         self.spires = []         # (x, z, height, base radius, seed): giant hoodoos
         self.blocks = None       # the blocks you built here (each place keeps its own - see Game.travel)
         self.waypoints = []      # ...and its own compass waypoints
@@ -6025,6 +6157,250 @@ def make_mount(parent, x, y, z, heading, kind):
     return Motorcycle(parent, x, y, z, heading, kind)
 
 
+def four_legs(root, hip, length, spread_x, front_z, back_z, thick, col, paw):
+    """Four leg pivots hanging from the hips (they swing to walk). Returns [(pivot, phase)]."""
+    legs = []
+    for x, z, phase in ((-spread_x, front_z, 0.0), (spread_x, front_z, math.pi),
+                        (-spread_x, back_z, math.pi), (spread_x, back_z, 0.0)):
+        pivot = root.attachNewNode("leg")
+        pivot.setPos(x, hip, z)
+        leg = MeshBuilder()
+        leg.tube((0, 0, 0), (0, -length * 0.55, 0.02), thick, thick * 0.8, col, 6)
+        leg.tube((0, -length * 0.55, 0.02), (0, -length, 0), thick * 0.75, thick * 0.65, col, 6)
+        leg.cylinder((0, -length, 0.03), thick * 0.9, thick * 0.6, paw, 6)
+        leg.node(pivot)
+        legs.append((pivot, phase))
+    return legs
+
+
+def pet_mesh(parent, kind):
+    """A friendly animal (head towards +z) standing at the origin. Returns its root, leg pivots and wiggle
+    nodes (a snake's body segments, or a tail that wags)."""
+    root = parent.attachNewNode(kind)
+
+    def orb(builder, pos, radius, col):           # a ball given by its radius (ball() takes a diameter)
+        size = tuple(r * 2 for r in radius) if isinstance(radius, tuple) else radius * 2
+        builder.ball(pos, size, col)
+
+    mb = MeshBuilder()
+    legs, wiggle = [], []
+    eye = (0.05, 0.04, 0.03)
+    if kind == "rabbit":
+        fur, light = (0.62, 0.52, 0.40), (0.86, 0.80, 0.70)
+        orb(mb, (0, 0.3, -0.05), (0.27, 0.25, 0.38), fur)                               # body
+        orb(mb, (0, 0.24, 0.05), (0.2, 0.17, 0.26), light)                              # pale belly
+        orb(mb, (0, 0.46, 0.28), (0.15, 0.15, 0.18), fur)                               # head
+        orb(mb, (0, 0.43, 0.42), (0.07, 0.06, 0.06), light)                             # muzzle
+        orb(mb, (0, 0.45, 0.47), 0.025, (0.75, 0.45, 0.45))                             # pink nose
+        for s in (-1, 1):
+            orb(mb, (0.1 * s, 0.5, 0.36), 0.03, eye)
+            mb.slab((0.05 * s, 0.56, 0.24), (0.09 * s, 0.92, 0.16), 0.09, 0.03, fur)    # long ears
+            mb.slab((0.05 * s, 0.6, 0.245), (0.085 * s, 0.86, 0.17), 0.05, 0.035, (0.85, 0.62, 0.58))
+            orb(mb, (0.13 * s, 0.17, -0.2), (0.09, 0.12, 0.2), fur)                     # big back feet
+        orb(mb, (0, 0.36, -0.42), 0.09, (0.97, 0.96, 0.94))                             # cotton tail
+        legs = four_legs(root, 0.2, 0.2, 0.09, 0.18, 0.05, 0.035, fur, light)
+        for pivot, _ in legs[2:]:                     # (the back legs are the big folded feet)
+            pivot.removeNode()
+        legs = legs[:2]
+    elif kind == "snake":
+        scales, belly = (0.62, 0.50, 0.30), (0.85, 0.76, 0.52)
+        orb(mb, (0, 0.1, 0.12), (0.12, 0.08, 0.17), scales)                             # head
+        orb(mb, (0, 0.08, 0.2), (0.08, 0.05, 0.08), belly)
+        for s in (-1, 1):
+            orb(mb, (0.07 * s, 0.14, 0.17), 0.025, eye)
+        mb.tube((0, 0.08, 0.27), (0, 0.07, 0.38), 0.012, 0.004, (0.75, 0.15, 0.2), 3)   # flicking tongue
+        for k in range(14):                                   # the body: a chain of segments that slither
+            seg = root.attachNewNode("seg")
+            seg.setPos(0, 0, -k * 0.13)
+            r = 0.085 - max(0, k - 8) * 0.012
+            part = MeshBuilder()
+            orb(part, (0, 0.07, 0), (r, r * 0.8, 0.1), scales if k % 3 else (0.36, 0.26, 0.16))   # banded
+            part.node(seg)
+            wiggle.append(seg)
+    elif kind == "roadrunner":
+        feather, dark, pale = (0.45, 0.36, 0.26), (0.18, 0.16, 0.15), (0.86, 0.82, 0.74)
+        orb(mb, (0, 0.72, 0), (0.2, 0.2, 0.36), feather)                                # body
+        orb(mb, (0, 0.66, 0.08), (0.15, 0.15, 0.24), pale)                              # pale breast
+        mb.tube((0, 0.8, 0.22), (0, 1.0, 0.33), 0.1, 0.08, feather, 6)                 # neck
+        orb(mb, (0, 1.04, 0.36), (0.1, 0.1, 0.13), feather)                             # head
+        mb.tube((0, 1.03, 0.45), (0, 0.99, 0.68), 0.03, 0.006, (0.3, 0.28, 0.24), 5)   # long beak
+        for k in range(4):                                                              # shaggy crest
+            mb.tube((0, 1.1, 0.33 - k * 0.04), (0, 1.22 - k * 0.02, 0.24 - k * 0.06), 0.025, 0.005, dark, 3)
+        for s in (-1, 1):
+            orb(mb, (0.07 * s, 1.07, 0.4), 0.022, eye)
+            orb(mb, (0.075 * s, 1.07, 0.37), (0.01, 0.025, 0.05), (0.4, 0.6, 0.9))      # blue-and-red eye patch
+            mb.slab((0.17 * s, 0.75, 0.1), (0.19 * s, 0.7, -0.3), 0.18, 0.04, dark)     # folded wings
+        tail = root.attachNewNode("tail")
+        tail.setPos(0, 0.76, -0.3)
+        tb = MeshBuilder()
+        tb.slab((0, 0, 0), (0, 0.32, -0.62), 0.13, 0.03, dark)                          # long upturned tail
+        tb.slab((0, 0, 0), (0, 0.25, -0.55), 0.1, 0.04, feather)
+        tb.node(tail)
+        wiggle.append(tail)
+        for s in (-1, 1):                                                               # two long running legs
+            pivot = root.attachNewNode("leg")
+            pivot.setPos(0.08 * s, 0.6, 0.0)
+            leg = MeshBuilder()
+            leg.tube((0, 0, 0), (0, -0.3, -0.05), 0.035, 0.02, (0.45, 0.42, 0.38), 5)
+            leg.tube((0, -0.3, -0.05), (0, -0.6, 0.02), 0.02, 0.018, (0.45, 0.42, 0.38), 5)
+            leg.tube((0, -0.6, 0.02), (0, -0.6, 0.14), 0.02, 0.008, (0.45, 0.42, 0.38), 3)   # toes
+            leg.node(pivot)
+            legs.append((pivot, 0.0 if s < 0 else math.pi))
+    elif kind == "coyote":
+        fur, light, dark = (0.66, 0.55, 0.42), (0.86, 0.80, 0.70), (0.25, 0.20, 0.17)
+        orb(mb, (0, 0.72, -0.05), (0.27, 0.28, 0.62), fur)                              # body
+        orb(mb, (0, 0.66, 0.1), (0.2, 0.2, 0.45), light)                                # pale belly
+        mb.tube((0, 0.8, 0.45), (0, 0.95, 0.65), 0.15, 0.12, fur, 7)                    # neck
+        orb(mb, (0, 0.98, 0.72), (0.15, 0.15, 0.17), fur)                               # head
+        mb.tube((0, 0.95, 0.8), (0, 0.9, 1.04), 0.08, 0.035, light, 6)                  # narrow snout
+        orb(mb, (0, 0.91, 1.04), 0.03, dark)                                            # nose
+        for s in (-1, 1):
+            orb(mb, (0.07 * s, 1.03, 0.84), 0.022, (0.55, 0.42, 0.12))                  # amber eyes
+            mb.tube((0.08 * s, 1.08, 0.7), (0.1 * s, 1.26, 0.66), 0.05, 0.008, fur, 4)  # big pointed ears
+        tail = root.attachNewNode("tail")
+        tail.setPos(0, 0.78, -0.6)
+        tb = MeshBuilder()
+        tb.tube((0, 0, 0), (0, -0.25, -0.35), 0.06, 0.09, fur, 6)                       # bushy tail...
+        tb.tube((0, -0.25, -0.35), (0, -0.4, -0.55), 0.09, 0.03, dark, 6)               # ...with a black tip
+        tb.node(tail)
+        wiggle.append(tail)
+        legs = four_legs(root, 0.62, 0.62, 0.13, 0.4, -0.45, 0.05, fur, dark)
+    else:                                                                               # bison
+        hide, shag, horn = (0.36, 0.24, 0.15), (0.22, 0.14, 0.09), (0.15, 0.13, 0.11)
+        orb(mb, (0, 1.3, -0.35), (0.7, 0.72, 1.25), hide)                               # body
+        orb(mb, (0, 1.62, 0.45), (0.82, 0.88, 0.75), shag)                              # the great shaggy hump
+        orb(mb, (0, 1.2, 1.05), (0.42, 0.5, 0.45), shag)                                # head, held low
+        orb(mb, (0, 1.08, 1.4), (0.28, 0.25, 0.2), (0.18, 0.12, 0.08))                  # muzzle
+        orb(mb, (0, 0.82, 1.2), (0.22, 0.3, 0.18), shag)                                # beard
+        for s in (-1, 1):
+            orb(mb, (0.3 * s, 1.3, 1.25), 0.04, eye)
+            mb.tube((0.32 * s, 1.45, 1.05), (0.52 * s, 1.5, 1.1), 0.07, 0.05, horn, 5)   # short curved horns
+            mb.tube((0.52 * s, 1.5, 1.1), (0.55 * s, 1.68, 1.15), 0.05, 0.01, horn, 5)
+        tail = root.attachNewNode("tail")
+        tail.setPos(0, 1.5, -1.5)
+        tb = MeshBuilder()
+        tb.tube((0, 0, 0), (0, -0.65, -0.12), 0.05, 0.03, hide, 5)
+        orb(tb, (0, -0.7, -0.12), (0.07, 0.15, 0.07), shag)                             # tufted end
+        tb.node(tail)
+        wiggle.append(tail)
+        legs = four_legs(root, 1.0, 1.0, 0.36, 0.55, -1.05, 0.12, hide, horn)
+    mb.node(root)
+    return root, legs, wiggle
+
+
+class Helicopter:
+    """The rescue helicopter (nose towards +z, skids at the origin): red and white, blades turning, and a rope
+    ladder it lets down for you."""
+
+    def __init__(self, parent):
+        self.root = parent.attachNewNode("helicopter")
+        red, white, dark, glass = (0.78, 0.13, 0.1), (0.92, 0.9, 0.86), (0.16, 0.16, 0.17), (0.5, 0.72, 0.84)
+        mb = MeshBuilder()
+        mb.ball((0, 2.2, 0.2), (3.0, 2.6, 5.6), red)                                     # the cabin
+        mb.ball((0, 2.45, 2.1), (2.4, 1.9, 2.4), glass)                                  # the big cockpit window
+        mb.box((0, 3.55, -0.6), (1.6, 0.8, 2.6), white)                                  # engine housing
+        mb.box((1.42, 2.15, 0.1), (0.12, 1.3, 1.4), dark)                                # the open side door
+        mb.box((-1.42, 2.15, 0.1), (0.12, 1.1, 1.2), white)                              # a white cross panel
+        mb.box((-1.5, 2.15, 0.1), (0.04, 0.8, 0.22), red)
+        mb.box((-1.5, 2.15, 0.1), (0.04, 0.22, 0.8), red)
+        mb.tube((0, 2.6, -2.2), (0, 3.0, -8.5), 0.45, 0.2, white, 8)                     # tail boom
+        mb.box((0, 3.8, -8.45), (0.12, 1.8, 1.0), red)                                   # tail fin
+        mb.box((0, 3.0, -7.4), (2.2, 0.1, 0.6), red)                                     # tail plane
+        mb.tube((0, 3.9, -0.2), (0, 4.5, -0.2), 0.16, 0.12, dark, 6)                     # rotor mast
+        for s in (-1, 1):                                                                 # the landing skids
+            mb.tube((1.3 * s, 0.15, -2.0), (1.3 * s, 0.15, 2.4), 0.08, 0.08, dark, 6)
+            mb.tube((1.3 * s, 0.15, 2.4), (1.3 * s, 0.45, 2.9), 0.08, 0.06, dark, 6)
+            for z in (-1.0, 1.4):
+                mb.tube((0.85 * s, 1.15, z), (1.3 * s, 0.15, z), 0.06, 0.06, dark, 5)
+        mb.node(self.root)
+        self.rotor = self.root.attachNewNode("rotor")
+        self.rotor.setPos(0, 4.5, -0.2)
+        blades = MeshBuilder()
+        blades.box((0, 0, 0), (11.5, 0.06, 0.38), dark)
+        blades.box((0, 0, 0), (0.38, 0.06, 11.5), dark)
+        blades.ball((0, 0.05, 0), 0.4, (0.35, 0.35, 0.36))
+        blades.node(self.rotor)
+        self.tail = self.root.attachNewNode("tail rotor")
+        self.tail.setPos(0.18, 3.1, -8.6)
+        small = MeshBuilder()
+        small.box((0, 0, 0), (0.06, 2.2, 0.22), dark)
+        small.box((0, 0, 0), (0.06, 0.22, 2.2), dark)
+        small.node(self.tail)
+        self.ladder = self.root.attachNewNode("ladder")              # a rope ladder down from the side door
+        rope = MeshBuilder()
+        for z in (-0.25, 0.45):
+            rope.tube((1.5, 1.6, z), (1.55, -8.5, z), 0.03, 0.03, (0.62, 0.5, 0.32), 4)
+        for k in range(22):
+            rope.box((1.53, 1.3 - k * 0.45, 0.1), (0.06, 0.05, 0.72), (0.45, 0.32, 0.18))
+        rope.node(self.ladder)
+        set_visible(self.ladder, False)
+        self.x = self.y = self.z = 0.0
+        self.heading = 0.0
+        self.tilt = 0.0                  # nose down when it flies fast
+
+    def place(self, dt):
+        self.rotor.setH(self.rotor.getH() + dt * 1100)            # the blades turn - a blur at full speed
+        self.tail.setP(self.tail.getP() + dt * 2000)
+        self.root.setPos(self.x, self.y, self.z)
+        self.root.setHpr(-self.heading, self.tilt, 0)
+
+    def door(self):
+        """Where something at this spot on the helicopter is in the world (default: just inside the side door)."""
+        return self.point(0.9, 1.1, 0.1)
+
+    def point(self, x, y, z):
+        at = self.root.getParent().getRelativePoint(self.root, Vec3(x, y, z))
+        return at[0], at[1], at[2]
+
+    def remove(self):
+        self.root.removeNode()
+
+
+class Pet:
+    """A friendly desert animal. Wild, it wanders about; fed a healing bottle, it follows you everywhere."""
+
+    def __init__(self, parent, kind, x, y, z):
+        self.kind = kind
+        info = PETS[kind]
+        self.name, self.speed, self.gap = info["name"], info["speed"], info["gap"]
+        self.root, self.legs, self.wiggle = pet_mesh(parent, kind)
+        self.x, self.y, self.z = x, y, z
+        self.heading = random.uniform(0, 360)
+        self.pace = 0.0                  # how fast it is moving right now
+        self.t = random.uniform(0, 10)
+        self.tame = False
+        self.walking = False
+        self.wander_clock = random.uniform(0, 4)
+        self.happy = 0.0                 # tail wagging / hopping for joy after a treat
+        self.place()
+
+    def place(self):
+        hop = 0.0
+        if self.kind == "rabbit" and self.pace > 0.3:          # rabbits bound along
+            hop = abs(math.sin(self.t * 9)) * 0.25
+        self.root.setPos(self.x, self.y + hop, self.z)
+        self.root.setHpr(-self.heading, 0, 0)
+
+    def animate(self, dt):
+        self.t += dt
+        self.happy = max(0.0, self.happy - dt)
+        stride = clamp(self.pace / 3.0, 0.0, 1.0)
+        rate = 6 + self.pace * 2.2
+        for pivot, phase in self.legs:
+            pivot.setP(math.sin(self.t * rate + phase) * 38 * stride)
+        if self.kind == "snake":                              # an S-curve rippling down its body
+            for k, seg in enumerate(self.wiggle):
+                seg.setX(math.sin(self.t * (3 + self.pace * 2) - k * 0.75) * (0.04 + 0.11 * min(1.0, k / 4))
+                         * (0.3 + stride))
+        else:
+            wag = 40 if self.happy > 0 or (self.tame and self.pace < 0.3) else 8
+            for tail in self.wiggle:
+                tail.setH(math.sin(self.t * (14 if wag > 10 else 3)) * wag)
+
+    def remove(self):
+        self.root.removeNode()
+
+
 class Humanoid(Enemy):
     """Raiders, riflemen and ghouls: people (or what is left of them) on two legs."""
 
@@ -7370,13 +7746,16 @@ class Hud:
         self.fade = Entity(parent=ui, model="quad", scale=(aspect, 1), color=color.rgba(0, 0, 0, 0), z=0.2)
         self.scope = Entity(parent=ui, model="quad", texture=ui_texture(scope_image(aspect)), scale=(aspect, 1), z=0.5,
                             enabled=False)
-        self.panels = {
-            "pause": self._panel(panel_image("PAUSED", [
-                "", "The desert waits for no one...", "",
-                ("Click to continue", 40, (150, 60, 20), True)], "", size=(1200, 600)), 0.48),
-        }
+        self.paused = False                      # the Esc menu is up (over the game)
         self.title_ui = self._title_screen(aspect)
         self.dead_ui, self.stat_values, self.rise_button = self._death_screen(aspect)
+        self.won_ui, self.won_record, self.again_button = self._victory_screen(aspect)
+        self.flare_note = Text(parent=self.root, text="RESCUE FLARE READY  -  press G", origin=(0.5, 0.5),
+                               position=(aspect / 2 - 0.04, 0.4), scale=1.1, color=color.rgb32(255, 120, 90),
+                               enabled=False)
+        # the settings' FPS and RAM read-out, top right on every screen (game and menus)
+        self.perf = Text(parent=camera.ui, text="", origin=(0.5, 0.5), position=(aspect / 2 - 0.015, 0.493),
+                         scale=0.9, color=color.rgb32(255, 240, 200), z=-3, enabled=False)
         self.motes = self._motes(aspect)         # sand drifting across the menus
         self.menu_t = 0.0
         self.inventory, self.inv_entries = self._inventory(textures)
@@ -7386,6 +7765,15 @@ class Hud:
         self.textures = textures
         self.loadout, self.loadout_buttons, self.begin_button = self._loadout(textures)
         self.lobby = self._lobby()
+        self.main_menu, self.menu_buttons = self._main_menu()
+        self.pause_menu, self.pause_card, self.pause_buttons = self._pause_menu(aspect)
+        self.setting_pages, self.setting_buttons, self.setting_values, self.setting_backs = {}, {}, {}, {}
+        for page, title in (("settings", "SETTINGS"), ("sound", "SOUND SETTINGS")):
+            card, buttons, values, back = self._settings_page(page, title)
+            self.setting_pages[page], self.setting_backs[page] = card, back
+            self.setting_buttons.update(buttons)
+            self.setting_values.update(values)
+        self.page = "main"
         self.cause = Text(parent=self.dead_ui, text="", origin=(0, 0), y=0.04 + 0.42 - DEATH_CAUSE_Y * 0.84 / 900,
                           scale=1.4, color=color.rgb32(130, 26, 16), z=-0.05)
         self.selected = -1
@@ -7395,6 +7783,7 @@ class Hud:
         """The start screen: a film-like frame over the desert at sunset, the SANDBOUND emblem and the story.
         (The gear journal on the right is the loadout, see _loadout.)"""
         root = Entity(parent=camera.ui, enabled=False, z=-0.9)
+        Entity(parent=root, model="quad", texture=ui_texture(menu_backdrop_image(aspect)), scale=(aspect, 1), z=0.4)
         Entity(parent=root, model="quad", texture=ui_texture(cinema_image(aspect)), scale=(aspect, 1), z=0.3)
         logo = title_logo_image()
         Entity(parent=root, model="quad", texture=ui_texture(logo), position=(-0.41, 0.2),
@@ -7441,6 +7830,28 @@ class Hud:
         return root, values, rise
 
     @staticmethod
+    def _victory_screen(aspect):
+        """You beat the desert: the calm evening backdrop and a journal page telling how you got out.
+        Returns (root, the record text, the PLAY AGAIN button)."""
+        root = Entity(parent=camera.ui, enabled=False, z=-0.9)
+        Entity(parent=root, model="quad", texture=ui_texture(menu_backdrop_image(aspect)), scale=(aspect, 1), z=0.4)
+        Entity(parent=root, model="quad", texture=ui_texture(cinema_image(aspect)), scale=(aspect, 1), z=0.3)
+        book = journal_image(1300, 1000, "RESCUED!")
+        Entity(parent=root, model="quad", texture=ui_texture(book), scale=(0.84 * 1300 / 1000, 0.84), z=0.1)
+        ink, faded = color.rgb32(70, 38, 18), color.rgb32(110, 72, 40)
+        Text(parent=root, text="You beat the desert!", origin=(0, 0), y=0.24, scale=2.2,
+             color=color.rgb32(150, 60, 20), z=0.0)
+        Text(parent=root, text="A helicopter saw your flare and flew you out of the sands, home at last.",
+             origin=(0, 0), y=0.17, scale=1.0, color=faded, z=0.0)
+        record = Text(parent=root, text="", origin=(0, 0), y=0.02, scale=1.25, color=ink, z=0.0)
+        again = Button(parent=root, model="quad", color=color.rgb32(150, 60, 20), position=(0, -0.24),
+                       scale=(0.36, 0.07), highlight_color=color.rgb32(205, 95, 35),
+                       pressed_color=color.rgb32(120, 45, 15), z=0.0)
+        Text(parent=root, text="PLAY AGAIN   (R)", origin=(0, 0), position=(0, -0.24), scale=1.3,
+             color=color.rgb32(255, 236, 200), z=-0.05)
+        return root, record, again
+
+    @staticmethod
     def _motes(aspect):
         """Grains of sand and dust drifting across the menu screens."""
         motes = []
@@ -7464,6 +7875,7 @@ class Hud:
         pulse = 0.5 + 0.5 * math.sin(self.menu_t * 3)
         self.begin_button.color = color.rgb32(int(160 + 50 * pulse), int(64 + 30 * pulse), 22)
         self.rise_button.color = color.rgb32(int(140 + 50 * pulse), int(30 + 20 * pulse), 20)
+        self.again_button.color = color.rgb32(int(160 + 50 * pulse), int(64 + 30 * pulse), 22)
 
     @staticmethod
     def _inventory(textures):
@@ -7585,18 +7997,125 @@ class Hud:
         begin = Button(parent=root, model="quad", color=color.rgb32(150, 60, 20), position=(0, -0.255),
                        scale=(0.42, 0.085), highlight_color=color.rgb32(205, 95, 35),
                        pressed_color=color.rgb32(120, 45, 15))
-        Text(parent=root, text="SET OUT", origin=(0, 0), position=(0, -0.247), scale=1.9,
-             color=color.rgb32(255, 236, 200), z=-0.02)
+        self.begin_label = Text(parent=root, text="SET OUT", origin=(0, 0), position=(0, -0.247), scale=1.9,
+                                color=color.rgb32(255, 236, 200), z=-0.02)
         Text(parent=root, text="press Enter", origin=(0, 0), position=(0, -0.28), scale=0.65,
              color=color.rgb32(255, 210, 170), z=-0.02)
-        self.host_button, self.join_button = (               # two-player co-op
-            Button(parent=root, model="quad", color=color.rgb32(70, 110, 130), position=(x, -0.335), scale=(0.2, 0.05),
-                   highlight_color=color.rgb32(95, 145, 170), pressed_color=color.rgb32(50, 80, 95))
-            for x in (-0.11, 0.11))
-        for x, label in ((-0.11, "HOST CO-OP"), (0.11, "JOIN CO-OP")):
-            Text(parent=root, text=label, origin=(0, 0), position=(x, -0.335), scale=0.85,
-                 color=color.rgb32(235, 248, 255), z=-0.02)
+        self.gear_back = self._back_button(root, -0.335)
         return root, buttons, begin
+
+    @staticmethod
+    def _back_button(root, y):
+        back = Button(parent=root, model="quad", color=color.rgb32(110, 80, 60), position=(0, y), scale=(0.2, 0.05),
+                      highlight_color=color.rgb32(140, 105, 80), pressed_color=color.rgb32(80, 58, 44))
+        Text(parent=root, text="BACK  (Esc)", origin=(0, 0), position=(0, y), scale=0.85,
+             color=color.rgb32(255, 236, 200), z=-0.02)
+        return back
+
+    # the main menu's choices: (key, label, what it does)
+    MENU = (("single", "SINGLE PLAYER", "Survive the desert on your own"),
+            ("host", "HOST GAME", "Open a lobby and give a friend the code"),
+            ("join", "JOIN GAME", "Type in a friend's lobby code"),
+            ("settings", "SETTINGS", "Mouse, view and screen"),
+            ("sound", "SOUND SETTINGS", "Music, effects and the wind"),
+            ("quit", "QUIT", ""))
+
+    def _main_menu(self):
+        """The first thing you see: nothing starts until you pick what to do."""
+        root = Entity(parent=camera.ui, z=-1.2, enabled=False, position=(0.43, 0.0))
+        book = journal_image(1000, 1120, "MAIN MENU")
+        Entity(parent=root, model="quad", texture=ui_texture(book), scale=(0.82 * 1000 / 1120, 0.82), z=0.05)
+        ink, faded = color.rgb32(70, 38, 18), color.rgb32(110, 72, 40)
+        buttons = {}
+        for k, (key, label, about) in enumerate(self.MENU):
+            quit_row = key == "quit"
+            y = 0.225 - k * 0.088 - (0.02 if quit_row else 0.0)
+            button = Button(parent=root, model="quad", position=(0, y), scale=(0.24 if quit_row else 0.52, 0.072),
+                            color=color.rgb32(110, 80, 60) if quit_row else self.LOADOUT_OFF,
+                            highlight_color=color.rgb32(245, 214, 150), pressed_color=color.rgb32(200, 150, 80))
+            if quit_row:
+                Text(parent=root, text=label, origin=(0, 0), position=(0, y), scale=1.1,
+                     color=color.rgb32(255, 236, 200), z=-0.02)
+            else:
+                Text(parent=root, text=label, origin=(0, 0), position=(0, y + 0.013), scale=1.35, color=ink, z=-0.02)
+                Text(parent=root, text=about, origin=(0, 0), position=(0, y - 0.019), scale=0.7, color=faded,
+                     z=-0.02)
+            buttons[key] = button
+        return root, buttons
+
+    # the Esc menu in the game: (key, label)
+    PAUSE = (("resume", "RESUME"), ("settings", "SETTINGS"), ("sound", "SOUND SETTINGS"), ("die", "DIE"),
+             ("quit", "QUIT GAME"))
+
+    def _pause_menu(self, aspect):
+        """Esc in the game: the world stops behind a dark veil, and a journal card offers what to do.
+        Returns (the veil (holds every pause card), the card, {key: button})."""
+        veil = Entity(parent=camera.ui, z=-0.8, enabled=False)
+        Entity(parent=veil, model="quad", color=color.rgba(0.04, 0.02, 0.01, 0.62), scale=(aspect, 1), z=0.5)
+        card = Entity(parent=camera.ui, z=-1.2, enabled=False)
+        book = journal_image(1000, 1120, "PAUSED")
+        Entity(parent=card, model="quad", texture=ui_texture(book), scale=(0.82 * 1000 / 1120, 0.82), z=0.05)
+        Text(parent=card, text="The desert waits for no one...", origin=(0, 0), position=(0, 0.25), scale=0.95,
+             color=color.rgb32(110, 72, 40), z=-0.02)
+        buttons = {}
+        for k, (key, label) in enumerate(self.PAUSE):
+            y = 0.165 - k * 0.088
+            dark = key in ("die", "quit")
+            button = Button(parent=card, model="quad", position=(0, y), scale=(0.46, 0.07),
+                            color=color.rgb32(130, 42, 26) if key == "die" else
+                            color.rgb32(110, 80, 60) if dark else self.LOADOUT_OFF,
+                            highlight_color=color.rgb32(170, 64, 36) if key == "die" else color.rgb32(245, 214, 150),
+                            pressed_color=color.rgb32(200, 150, 80))
+            Text(parent=card, text=label, origin=(0, 0), position=(0, y), scale=1.3,
+                 color=color.rgb32(255, 236, 200) if dark else color.rgb32(70, 38, 18), z=-0.02)
+            buttons[key] = button
+        Text(parent=card, text="Esc to resume", origin=(0, 0), position=(0, -0.3), scale=0.7,
+             color=color.rgb32(110, 72, 40), z=-0.02)
+        return veil, card, buttons
+
+    def _settings_page(self, page, title):
+        """A settings page: a row per setting with - and + to change it. Returns (root, {(key, step): button},
+        {key: value text}, back button)."""
+        root = Entity(parent=camera.ui, z=-1.2, enabled=False, position=(0.43, 0.0))
+        book = journal_image(1000, 1120, title)
+        Entity(parent=root, model="quad", texture=ui_texture(book), scale=(0.82 * 1000 / 1120, 0.82), z=0.05)
+        ink, faded = color.rgb32(70, 38, 18), color.rgb32(110, 72, 40)
+        buttons, values = {}, {}
+        rows = SETTING_ROWS[page]
+        gap = 0.072 if len(rows) > 5 else 0.09
+        for k, row in enumerate(rows):
+            y = 0.225 - k * gap
+            Text(parent=root, text=row[1], origin=(-0.5, 0), position=(-0.3, y), scale=0.95, color=ink, z=-0.02)
+            for step, x, arrow in ((-1, 0.09, "-"), (1, 0.27, "+")):       # (ursina reads < > as colour tags)
+                button = Button(parent=root, model="quad", color=self.LOADOUT_OFF, position=(x, y),
+                                scale=(0.048, 0.05), highlight_color=color.rgb32(245, 214, 150),
+                                pressed_color=color.rgb32(200, 150, 80))
+                Text(parent=root, text=arrow, origin=(0, 0), position=(x, y), scale=1.2, color=ink, z=-0.02)
+                buttons[(row[0], step)] = button
+            values[row[0]] = Text(parent=root, text="", origin=(0, 0), position=(0.18, y), scale=1.05,
+                                  color=color.rgb32(150, 34, 22), z=-0.02)
+            Entity(parent=root, model="quad", color=color.rgba(0.43, 0.28, 0.16, 0.35), position=(0, y - gap / 2),
+                   scale=(0.6, 0.002), z=-0.01)                                      # a faint ruled line
+        Text(parent=root, text="Saved as you change them", origin=(0, 0), position=(0, -0.27), scale=0.7,
+             color=faded, z=-0.02)
+        return root, buttons, values, self._back_button(root, -0.32)
+
+    def show_page(self, page):
+        """Which card the title screen shows: the main menu, the gear journal, or a settings page."""
+        self.page = page
+        on = self.title_ui.enabled
+        self.main_menu.enabled = on and page == "main"
+        self.loadout.enabled = on and page == "gear" and not self.lobby.enabled
+        self.pause_menu.enabled = self.paused
+        self.pause_card.enabled = self.paused and page == "pause"
+        for name, card in self.setting_pages.items():
+            card.enabled = (on or self.paused) and page == name
+            card.x = 0.43 if on else 0.0         # (in the game's Esc menu they sit in the middle)
+
+    def refresh_settings(self):
+        for rows in SETTING_ROWS.values():
+            for row in rows:
+                set_text(self.setting_values[row[0]], setting_text(row))
 
     def _lobby(self):
         """The co-op lobby card: lobby codes to give out, or a box to type one in."""
@@ -7623,7 +8142,7 @@ class Hud:
 
     def show_lobby(self, on, typing=False):
         self.lobby.enabled = on
-        self.loadout.enabled = not on and self.title_ui.enabled     # the gear journal steps aside meanwhile
+        self.show_page(self.page)                # the gear journal steps aside meanwhile
         self.lobby_field.enabled = on and typing
         self.lobby_join.enabled = on and typing
         if on and typing:
@@ -7632,11 +8151,6 @@ class Hud:
     def mark_loadout(self, picks):
         for (slot, kind), button in self.loadout_buttons.items():
             button.color = self.LOADOUT_ON if picks[slot] == kind else self.LOADOUT_OFF
-
-    @staticmethod
-    def _panel(img, height):
-        return Entity(parent=camera.ui, model="quad", texture=ui_texture(img),
-                      scale=(height * img.size[0] / img.size[1], height), z=-1, enabled=False)
 
     def select(self, index):
         if index == self.selected:
@@ -7648,15 +8162,15 @@ class Hud:
         set_text(self.hint, SLOT_HINTS[SLOTS[index]])
 
     def show(self, name):
-        for key, panel in self.panels.items():
-            panel.enabled = key == name
-        self.loadout.enabled = name == "title"
+        self.paused = name == "pause"
         self.title_ui.enabled = name == "title"
         self.dead_ui.enabled = name == "dead"
+        self.won_ui.enabled = name == "won"
         if name != "title":
             self.show_lobby(False)
+        self.show_page("pause" if self.paused else "main")    # (back at the title: the main menu again)
         for mote in self.motes:
-            mote[0].enabled = name in ("title", "dead")
+            mote[0].enabled = name in ("title", "dead", "won")
         self.root.enabled = name is None or name == "pause"
         self.msg.enabled = name is None
         if name in ("dead", "title"):
@@ -7678,6 +8192,8 @@ class Game(Entity):
         super().__init__()
         self.app = app
         self.state = "title"
+        self.perf_clock, self.perf_frames = 0.0, 0     # the FPS and RAM read-out (settings), updated twice a second
+        self.world_shown = True                 # is the 3D world being drawn (not while in the menus)
         self.sfx = Sfx()
         self.music = Music(app)
         self.textures = Textures()
@@ -7864,6 +8380,13 @@ class Game(Entity):
         self.mirage_on = False
         self.mirage_alpha = 0.0
         self.mirage_clock = 20.0
+        self.giving_up = 0.0                # seconds left of sinking into the sand (DIE on the Esc menu)
+        self.has_flare = False              # the rescue flare you find on day FLARE_DAY (G fires it)
+        self.flare_given = False
+        self.rescue = None                  # the rescue under way: flare, helicopter and where it's at
+        self.pets = []                      # the animals you've fed: they follow you (wild ones live in World.pets)
+        self.pet_clock = 2.0
+        self.partner_pets = []              # co-op: your partner's tamed animals, drawn where they really are
         self.sheltered = False
         self.roofed = False
         self.indoors = False
@@ -7897,10 +8420,20 @@ class Game(Entity):
         self.picks = {"pistol": "revolver", "rifle": "rifle", "blade": "knife", "outfit": "nomad"}   # start menu
         for (slot, kind), button in self.hud.loadout_buttons.items():
             button.on_click = (lambda s=slot, k=kind: self.pick(s, k))
-        self.hud.begin_button.on_click = self.begin
+        self.hud.begin_button.on_click = self.set_out
         self.hud.rise_button.on_click = self.new_map
-        self.hud.host_button.on_click = self.host_lobby
-        self.hud.join_button.on_click = self.join_lobby
+        self.hud.again_button.on_click = self.new_map
+        self.menu_mode = "single"                # what SET OUT does on the gear page: single, host or join
+        for key, button in self.hud.menu_buttons.items():
+            button.on_click = (lambda k=key: self.menu_pick(k))
+        for (key, step), button in self.hud.setting_buttons.items():
+            button.on_click = (lambda k=key, s=step: self.change_setting(k, s))
+        for button in [self.hud.gear_back] + list(self.hud.setting_backs.values()):
+            button.on_click = self.menu_back
+        for key, button in self.hud.pause_buttons.items():
+            button.on_click = (lambda k=key: self.pause_pick(k))
+        load_settings()
+        self.apply_settings(start=True)
         self.hud.lobby_join.on_click = self.try_join
         self.hud.lobby_cancel.on_click = self.cancel_lobby
         self.hud.mark_loadout(self.picks)
@@ -7999,6 +8532,9 @@ class Game(Entity):
         self.water, self.health, self.regen = 100.0, 100.0, 0.0
         self.sunburn, self.burn_warned, self.indoor_dark = 0.0, False, 0.0
         self.crouch, self.mirage_on, self.mirage_alpha, self.mirage_clock = 0.0, False, 0.0, 20.0
+        self.giving_up = 0.0
+        self.has_flare = self.flare_given = False
+        self.end_rescue()
         set_visible(self.mirage, False)
         camera.rotation_z = 0
         self.day_time, self.day = 0.3, 1
@@ -8089,8 +8625,11 @@ class Game(Entity):
             if land is not self.world:          # the waypoints of the land you're not in
                 for wp in land.waypoints:
                     wp.remove()
-            for animal in land.mounts:
+            for animal in land.mounts + land.pets:
                 animal.remove()
+        for pet in self.pets:
+            pet.remove()
+        self.pets = []
         for wp in self.waypoints:              # they pointed at places in the old desert
             wp.remove()
         self.waypoints = []
@@ -8178,6 +8717,119 @@ class Game(Entity):
             camel.x, camel.y, camel.z = nx, ny, nz
             camel.animate(dt)
             camel.place()
+
+    # ---- friendly animals ----------------------------------------------------------
+    def pet_life(self, dt):
+        """Wild rabbits and snakes in the desert, roadrunners, coyotes and bison in the badlands: a few turn up
+        around you and wander about. The ones you've fed follow you everywhere, even into the other land."""
+        land, p = self.world, self.player
+        self.pet_clock -= dt
+        if self.pet_clock <= 0:
+            self.pet_clock = 2.5
+            for pet in list(land.pets):                # wild ones left far behind wander off for good
+                if math.hypot(pet.x - p.x, pet.z - p.z) > 220:
+                    pet.remove()
+                    land.pets.remove(pet)
+            kinds = [k for k, info in PETS.items() if info["land"] == land.biome]
+            if kinds and len(land.pets) < PET_WILD and random.random() < 0.6:
+                a, d = random.uniform(0, 2 * math.pi), random.uniform(40, 85)
+                x = clamp(p.x + math.sin(a) * d, -LIMIT + 25, LIMIT - 25)
+                z = clamp(p.z + math.cos(a) * d, -LIMIT + 25, LIMIT - 25)
+                y = land.ground(x, z)
+                if not self.blocked(x, z, y, 0.6, 1.5) and not self.in_pool(x, z):
+                    land.pets.append(Pet(self.fx_root, random.choice(kinds), x, y, z))
+        for pet in land.pets:
+            if math.hypot(pet.x - p.x, pet.z - p.z) < 170:
+                self.wander_pet(pet, dt)
+        for pet in self.pets:
+            self.follow_pet(pet, dt)
+
+    def wander_pet(self, pet, dt):
+        """A wild animal ambles about: a while standing, a while trotting off somewhere."""
+        pet.wander_clock -= dt
+        if pet.wander_clock <= 0:
+            pet.walking = random.random() < 0.6
+            pet.wander_clock = random.uniform(2, 6) if pet.walking else random.uniform(2, 5)
+            if pet.walking:
+                pet.heading += random.uniform(-90, 90)
+        want = pet.speed * 0.45 if pet.walking else 0.0
+        pet.pace += clamp(want - pet.pace, -dt * 6, dt * 4)
+        if pet.pace > 0.05 and not self.step_pet(pet, dt):
+            pet.heading += random.choice((-1, 1)) * random.uniform(90, 160)     # turn away and try again
+            pet.pace = 0.0
+        pet.animate(dt)
+        pet.place()
+
+    def follow_pet(self, pet, dt):
+        """A tamed animal keeps close at your heels; left far behind (or in the other land) it catches up."""
+        p = self.player
+        dist = math.hypot(pet.x - p.x, pet.z - p.z)
+        if dist > 60:                                  # it finds you again, a little way behind you
+            back = math.radians(p.rotation_y + 180 + random.uniform(-40, 40))
+            pet.x = clamp(p.x + math.sin(back) * 6, -LIMIT, LIMIT)
+            pet.z = clamp(p.z + math.cos(back) * 6, -LIMIT, LIMIT)
+            pet.y = self.world.ground(pet.x, pet.z, p.y + 1)
+            dist = 6.0
+        if dist > pet.gap:
+            pet.heading = math.degrees(math.atan2(p.x - pet.x, p.z - pet.z))
+            top = pet.speed if dist < 8 else max(pet.speed, 12.5)       # it runs to keep up when you get ahead
+            want = min(top, (dist - pet.gap) * 4)                      # ...and slows as it reaches you
+        else:
+            want = 0.0
+        pet.pace += clamp(want - pet.pace, -dt * 40, dt * 8)
+        if pet.pace > 0.05 and not self.step_pet(pet, dt):
+            for turn in (50, -50, 100, -100):          # round the wall or rock
+                pet.heading += turn
+                if self.step_pet(pet, dt):
+                    break
+                pet.heading -= turn
+        pet.animate(dt)
+        pet.place()
+
+    def step_pet(self, pet, dt):
+        """Move one step along its heading. False (and no move) when a wall, a cliff or the edge is in the way."""
+        ahead = math.radians(pet.heading)
+        nx, nz = pet.x + math.sin(ahead) * pet.pace * dt, pet.z + math.cos(ahead) * pet.pace * dt
+        ny = self.world.ground(nx, nz, pet.y + 1)
+        if (abs(nx) > LIMIT - 5 or abs(nz) > LIMIT - 5 or ny - pet.y > 1.0
+                or (not pet.tame and (pet.y - ny > 1.5 or self.in_pool(nx, nz)))
+                or self.blocked(nx, nz, pet.y, 0.3, 1.0)):
+            return False
+        pet.x, pet.z = nx, nz
+        pet.y += (ny - pet.y) * min(1.0, dt * 12)
+        return True
+
+    def in_pool(self, x, z):
+        return any(math.hypot(x - ox, z - oz) < 12.5 for ox, oz in self.world.oases)
+
+    def feed_pet(self):
+        """Right click with a healing bottle: feed it to the nearest friendly animal - and it's yours."""
+        p = self.player
+        wild = [pet for pet in self.world.pets if math.hypot(pet.x - p.x, pet.z - p.z) < PET_FEED_REACH + pet.gap]
+        tame = [pet for pet in self.pets if math.hypot(pet.x - p.x, pet.z - p.z) < PET_FEED_REACH + pet.gap]
+        if not wild:
+            if tame:
+                pet = tame[0]
+                pet.happy = 2.0
+                self.hud.say("Your %s nuzzles you happily." % pet.name, 1.8)
+            else:
+                self.hud.say("Right click feeds a healing bottle to a friendly animal close by - it'll follow you.",
+                             2.5)
+            return
+        if self.bottles <= 0:
+            self.hud.say("You have no healing bottle to feed it.", 2)
+            return
+        if len(self.pets) >= PET_MAX:
+            self.hud.say("You already have %d animals following you." % PET_MAX, 2)
+            return
+        pet = min(wild, key=lambda a: math.hypot(a.x - p.x, a.z - p.z))
+        self.bottles -= 1
+        self.world.pets.remove(pet)
+        pet.tame, pet.happy, pet.walking = True, 3.0, False
+        self.pets.append(pet)
+        self.sfx.play("gulp", 0.6)
+        self.particles.smoke(Vec3(pet.x, pet.y + 0.8 + pet.gap * 0.2, pet.z), 10, (1.0, 0.55, 0.7), 0.3, 1.3, 1.3)
+        self.hud.say("The %s drinks it up - it's your friend now and will follow you!" % pet.name, 3)
 
     def bar_life(self, dt):
         """Near a bar: motorcycles parked out front (yours to take) and a trader behind the counter."""
@@ -8366,6 +9018,83 @@ class Game(Entity):
     # The host runs the game as usual - creatures, storms, time of day - and hunts whichever of you is closer.
     # The guest builds the same desert from the host's seed, shows the host's creatures where the host says they
     # are, and sends its hits to the host. Each of you keeps your own health, gear, chests and pickups.
+    # ---- main menu and settings -------------------------------------------------------
+    def menu_pick(self, key):
+        """A main menu choice. Playing (alone, hosting or joining) first opens the gear journal."""
+        self.sfx.play("click", 0.6)
+        if key == "quit":
+            save_settings()
+            application.quit()
+        elif key in ("settings", "sound"):
+            self.hud.refresh_settings()
+            self.hud.show_page(key)
+        else:
+            self.menu_mode = key
+            set_text(self.hud.begin_label, {"single": "SET OUT", "host": "HOST GAME", "join": "JOIN GAME"}[key])
+            self.hud.show_page("gear")
+
+    def menu_back(self):
+        self.sfx.play("click", 0.5)
+        if self.state == "pause":                # a settings page opened from the Esc menu
+            self.hud.show_page("pause")
+            return
+        self.cancel_lobby()
+        self.hud.show_page("main")
+
+    def set_out(self):
+        """The gear journal's big button: set out alone, open a lobby, or type in a friend's code."""
+        if self.state != "title" or self.hud.page != "gear":
+            return
+        if self.menu_mode == "host":
+            self.host_lobby()
+        elif self.menu_mode == "join":
+            self.join_lobby()
+        else:
+            self.begin()
+
+    def change_setting(self, key, step):
+        row = next(r for rows in SETTING_ROWS.values() for r in rows if r[0] == key)
+        if len(row) == 2:
+            SETTINGS[key] = not SETTINGS[key]
+        else:
+            SETTINGS[key] = clamp(round(SETTINGS[key] + step * row[4], 2), row[2], row[3])
+        self.sfx.play("click", 0.6)
+        self.apply_settings()
+        save_settings()
+        self.hud.refresh_settings()
+
+    def apply_settings(self, start=False):
+        master = SETTINGS["master"] / 100
+        self.sfx.effects = master * SETTINGS["effects"] / 100
+        self.sfx.ambient = master * SETTINGS["ambience"] / 100
+        self.music.volume = master * SETTINGS["music"] / 100
+        camera.fov = self.fov * SETTINGS["fov"] / 78
+        counter = getattr(window, "fps_counter", None)
+        if counter is not None:                  # (our own read-out below shows the frame rate instead)
+            counter.enabled = False
+        self.hud.perf.enabled = SETTINGS["fps"]
+        self.perf_clock = 0.5                    # (fill it in on the very next frame)
+        if (not start or not SETTINGS["fullscreen"]) and bool(window.fullscreen) != SETTINGS["fullscreen"]:
+            window.fullscreen = SETTINGS["fullscreen"]
+            invoke(self._match_border, delay=0.15)
+
+    def show_performance(self, real_dt):
+        """The settings' read-out: frames per second, and how much of the computer's RAM the game is using."""
+        self.perf_frames += 1
+        self.perf_clock += real_dt                     # (the real time these frames took)
+        if self.perf_clock < 0.5:
+            return
+        fps = self.perf_frames / self.perf_clock
+        self.perf_clock, self.perf_frames = 0.0, 0
+        text = "%d FPS" % round(fps)
+        memory = memory_use()
+        if memory is not None:
+            used, total = memory
+            text += "   |   RAM %.1f%%  (%d MB of %.1f GB)" % (100.0 * used / total, used / 2 ** 20, total / 2 ** 30)
+        if text != self.hud.perf.text:
+            set_text(self.hud.perf, text)
+            self.hud.perf.create_background(padding=(0.03, 0.015), radius=0.005, color=color.rgba(0, 0, 0, 0.5))
+
     def host_lobby(self):
         """Wait for a partner two ways at once: through the online relay (from anywhere) and directly on this
         network (faster, if you share one). Whichever they come in by is used."""
@@ -8438,7 +9167,7 @@ class Game(Entity):
             return
         if net.error and not net.alive:
             self.lobby_text("Couldn't connect: %s." % net.error, "",
-                            "Check the code and that your partner is waiting in the lobby (HOST CO-OP).",
+                            "Check the code and that your partner is waiting in the lobby (HOST GAME).",
                             typing=True)
             net.error = None
             return
@@ -8483,7 +9212,9 @@ class Game(Entity):
             me = {"t": "me", "x": round(p.x, 2), "y": round(p.y, 2), "z": round(p.z, 2),
                   "yaw": round(p.rotation_y, 1), "land": self.world.biome, "safe": self.safe,
                   "ride": self.riding.kind if self.riding is not None else "", "look": self.picks["outfit"],
-                  "down": self.downed, "hold": self.held(), "crouch": round(self.crouch, 1)}
+                  "down": self.downed, "hold": self.held(), "crouch": round(self.crouch, 1),
+                  "pets": [[pet.kind, round(pet.x, 2), round(pet.y, 2), round(pet.z, 2), round(pet.heading),
+                            round(pet.pace, 1)] for pet in self.pets]}
             if self.net_role == "host":
                 me["time"], me["day"] = round(self.day_time, 5), self.day
                 me["storm"] = self.storm.phase
@@ -8537,6 +9268,8 @@ class Game(Entity):
                     if drop.net_id == message["id"] and not drop.taken:
                         drop.taken = True
                         set_visible(drop.node, False)
+            elif kind == "flare":                            # your partner called the helicopter: it's for you too
+                self.fire_flare(from_partner=True)
             elif kind == "mount":                            # the bike your kill left behind
                 x, z = message["x"], message["z"]
                 self.bikes.append(make_mount(self.fx_root, x, self.world.ground(x, z), z, message["h"],
@@ -8822,6 +9555,7 @@ class Game(Entity):
         walker.enabled = visible and not riding
         rider.enabled = riding
         self.partner_tag.enabled = visible
+        self.show_partner_pets(dt, q if visible else None)
         if not visible:
             return
         body = rider if riding else walker
@@ -8849,6 +9583,38 @@ class Game(Entity):
             self.pose_partner(body, q.get("hold"))
             body.scale_y += (1 - 0.32 * float(q.get("crouch", 0.0)) - body.scale_y) * follow    # hunkered down
         self.partner_tag.position = (body.x, body.y + (2.9 if riding else 2.3), body.z)
+
+    def show_partner_pets(self, dt, q):
+        """Co-op: the animals your partner has tamed, trotting along where they really are (in your land)."""
+        want = []
+        for entry in (q.get("pets") or []) if q is not None else []:
+            if (isinstance(entry, list) and len(entry) == 6 and entry[0] in PETS
+                    and all(isinstance(v, (int, float)) for v in entry[1:])):
+                want.append(entry)
+        if [pet.kind for pet in self.partner_pets] != [entry[0] for entry in want]:
+            for pet in self.partner_pets:            # someone new joined (or left) the pack: rebuild it
+                pet.remove()
+            self.partner_pets = []
+            for kind, x, y, z, heading, _ in want:
+                pet = Pet(self.fx_root, kind, x, y, z)
+                pet.tame, pet.heading = True, heading
+                self.partner_pets.append(pet)
+        if not want:
+            return
+        follow = min(1.0, dt * 12)
+        ahead = min(time.time() - q.get("at", 0.0), 0.25)       # carry on the way it was going between updates
+        for pet, (_, x, y, z, heading, pace) in zip(self.partner_pets, want):
+            a = math.radians(heading)
+            x, z = x + math.sin(a) * pace * ahead, z + math.cos(a) * pace * ahead
+            if math.hypot(x - pet.x, z - pet.z) > 20:
+                pet.x, pet.y, pet.z = x, y, z
+            else:
+                pet.x += (x - pet.x) * follow
+                pet.y += (y - pet.y) * follow
+                pet.z += (z - pet.z) * follow
+            pet.heading, pet.pace = heading, pace
+            pet.animate(dt)
+            pet.place()
 
     def go_down(self):
         """Co-op: at 0 health you don't die - you go down. Your partner has BLEED_OUT seconds to reach you
@@ -9227,7 +9993,7 @@ class Game(Entity):
         self.traders = {}
         self.send_patrons_home()
         self.world.bar_bikes.clear()             # (their parked bikes are put out again when you come back)
-        for animal in self.world.mounts:         # the desert's camels stay in the desert
+        for animal in self.world.mounts + self.world.pets:     # the desert's camels stay in the desert
             set_visible(animal.root, False)
         self.world.pause()                       # the land you leave goes to sleep, just as you left it
         set_visible(self.blocks.root, False)
@@ -9235,7 +10001,7 @@ class Game(Entity):
             wp.show(False)
         self.world.waypoints = self.waypoints
         self.world = land                        # ...and the other one wakes up
-        for animal in land.mounts:
+        for animal in land.mounts + land.pets:
             set_visible(animal.root, True)
         self.blocks = land.blocks
         set_visible(self.blocks.root, True)
@@ -9289,7 +10055,12 @@ class Game(Entity):
     def set_fov(self, fov):
         if abs(fov - self.fov) > 0.05:
             self.fov = fov
-            camera.fov = fov
+            camera.fov = fov * SETTINGS["fov"] / 78          # (the settings' field of view widens or narrows it)
+
+    @staticmethod
+    def view_shake(duration, magnitude):
+        if SETTINGS["shake"]:
+            camera.shake(duration=duration, magnitude=magnitude)
 
     # ---- input ---------------------------------------------------------------
     # noinspection PyBroadException
@@ -9324,6 +10095,9 @@ class Game(Entity):
     def on_key(self, key):
         if key == "f11":
             invoke(self._match_border, delay=0.15)
+            SETTINGS["fullscreen"] = not SETTINGS["fullscreen"]      # (ursina flips the window itself)
+            save_settings()
+            self.hud.refresh_settings()
             return
         if self.state == "title" and self.lobby_mode is not None:   # the co-op lobby card is open
             if key == "escape":
@@ -9337,21 +10111,246 @@ class Game(Entity):
                 self.hud.say(note, 2.5)
             return
         if self.state == "title":
-            if key in ("enter", "space"):         # the gear picked in the menu (or the defaults)
-                self.begin()
+            if key in ("enter", "space") and self.hud.page == "gear":     # the gear picked in the journal
+                self.set_out()
+            elif key == "escape" and self.hud.page != "main":
+                self.menu_back()
         elif self.state == "pause":
-            if key in ("escape", "left mouse down"):
-                self.state = "play"
-                self.hud.show(None)
-                self.lock_mouse(True)
-        elif self.state == "dead":
+            if key == "escape":
+                if self.hud.page == "pause":
+                    self.resume()
+                else:
+                    self.menu_back()             # from a settings page back to the Esc menu
+        elif self.state in ("dead", "won"):
             if key == "r":
                 self.new_map()
-        else:
+        elif self.state == "play":
             self.play_input(key)
 
+    def resume(self):
+        self.state = "play"
+        self.hud.show(None)
+        self.lock_mouse(True)
+
+    def pause_pick(self, key):
+        """A choice on the Esc menu."""
+        if self.state != "pause":
+            return
+        self.sfx.play("click", 0.6)
+        if key == "resume":
+            self.resume()
+        elif key in ("settings", "sound"):
+            self.hud.refresh_settings()
+            self.hud.show_page(key)
+        elif key == "die":
+            self.resume()
+            self.give_up()
+        elif key == "quit":
+            save_settings()
+            if self.net is not None:             # (tell your co-op partner you've gone)
+                self.net.close()
+            application.quit()
+
+    def give_up(self):
+        """DIE on the Esc menu: you drop your gun, sink to your knees in the sand and the world fades away."""
+        if self.giving_up > 0 or self.downed:
+            return
+        self.giving_up = GIVE_UP_TIME
+        if self.riding is not None:
+            self.dismount()
+        self.aiming = False
+        set_visible(self.view, False)
+        self.sfx.play("land", 0.7)
+        self.head.animate("y", 1.1, duration=1.1, curve=curve.out_quad)               # down onto your knees
+        self.head.animate("rotation_x", 24, duration=1.6, curve=curve.in_out_sine)    # head bowed to the sand
+        self.head.animate("rotation_z", 9, duration=1.6, curve=curve.in_out_sine)
+        self.hud.say("You sink to your knees and let the desert take you...", GIVE_UP_TIME)
+
+    def give_up_tick(self, dt):
+        self.giving_up -= dt                     # (the screen darkens meanwhile - see update_hud)
+        if self.giving_up <= 0:
+            self.giving_up = 0.0
+            self.hud.fade.color = color.rgba(0, 0, 0, 0)
+            self.health = 0.0
+            self.death_cause = "Gave up and let the desert take you"
+            self.die()                           # (in co-op you go down - your partner can still save you)
+
+    # ---- the rescue (beating the game) ------------------------------------------------------
+    def flare_check(self):
+        """Live to day FLARE_DAY and you find a rescue flare."""
+        if not self.flare_given and self.day >= FLARE_DAY:
+            self.flare_given = self.has_flare = True
+            self.sfx.play("chime", 0.9)
+            self.hud.say("Day %d! You found a RESCUE FLARE - press G to fire it and call for a helicopter."
+                         % self.day, 6)
+
+    def fire_flare(self, from_partner=False):
+        """G: the flare streaks up and bursts red over the desert. A helicopter sees it, comes in, drops a rope
+        ladder, and flies you out - you've beaten the game. (In co-op it comes for both of you.)"""
+        if self.state != "play" or self.rescue is not None:
+            return
+        if not from_partner:
+            self.has_flare = False
+            self.net_send({"t": "flare"})
+        if self.riding is not None:
+            self.dismount()
+        self.close_inventory()
+        self.close_shop()
+        self.downed = self.aiming = False
+        self.giving_up = 0.0
+        self.state = "rescue"
+        self.sfx.wind(0)
+        self.sfx.loop("murmur", 0)
+        set_visible(self.view, False)
+        self.body.show(False)
+        self.hud.show("rescue")
+        self.hud.msg.enabled = True
+        self.head.rotation_z = 0.0
+        p = self.player
+        a = math.radians(p.rotation_y + random.uniform(-50, 50))     # it comes in from roughly ahead of you
+        heli = Helicopter(self.fx_root)
+        heli.x, heli.z = p.x + math.sin(a) * 300, p.z + math.cos(a) * 300
+        heli.y = self.world.ground(heli.x, heli.z) + 70
+        heli.heading = math.degrees(math.atan2(p.x - heli.x, p.z - heli.z))
+        set_visible(heli.root, False)
+        flare = alpha_blend(glowing(quad_node(self.fx_root, self.textures.glow, 2.2, (1, 0.16, 0.08, 0.95))))
+        flare.setDepthWrite(False)                       # (painted over the sky, so it reads as red even by day)
+        flare.setBin("transparent", 11)
+        core = additive(glowing(quad_node(flare, self.textures.glow, 0.35, (1, 0.8, 0.6, 1))))    # white-hot heart
+        core.setBin("transparent", 12)
+        side = math.radians(p.rotation_y + 90)
+        self.rescue = {"t": 0.0, "phase": "flare", "since": 0.0, "heli": heli, "flare": flare, "burst": False,
+                       "fpos": [p.x + math.sin(side) * 0.5, p.y + 1.6, p.z + math.cos(side) * 0.5]}
+        self.sfx.play("flare", 1.0)
+        self.hud.say("Your partner fired the rescue flare!" if from_partner else
+                     "You fire the rescue flare into the sky!", 3)
+
+    def end_rescue(self):
+        """Clear away the flare and helicopter (after the rescue, or when a new run begins)."""
+        rescue, self.rescue = self.rescue, None
+        if rescue is not None:
+            rescue["heli"].remove()
+            rescue["flare"].removeNode()
+            self.sfx.loop("rotor", 0)
+
+    def rescue_tick(self, dt):
+        """The rescue, played out: the flare climbs and bursts, the helicopter flies in and hovers, you climb the
+        ladder, and it carries you off over the dunes as the screen fades."""
+        r, p, heli = self.rescue, self.player, self.rescue["heli"]
+        r["t"] += dt
+        r["since"] += dt
+        t, since = r["t"], r["since"]
+        self.world.stream(p.x, p.z, 0, slice_time=0.004)
+        self.particles.update(dt, self.particle_ground)
+        fx, fy, fz = r["fpos"]                           # the flare
+        if t < 2.0:
+            r["fpos"][1] += (20 + 30 * t) * dt          # it streaks up, trailing smoke
+            self.particles.smoke(Vec3(fx, fy, fz), 1, (0.9, 0.6, 0.55), 0.6, 0.3, 2.5)
+        elif not r["burst"]:
+            r["burst"] = True
+            self.sfx.play("rumble", 0.5)
+            self.hud.say("The flare bursts red high above the dunes...", 3)
+        else:
+            r["fpos"][1] -= 1.5 * dt                    # a parachute flare: it drifts down, burning
+        size = 2.2 if not r["burst"] else (18 + 3 * math.sin(t * 9)) * clamp((26 - t) / 6, 0, 1)
+        r["flare"].setScale(max(0.01, size))
+        r["flare"].setPos(*r["fpos"])
+        phase = r["phase"]
+        hover = (p.x + math.sin(math.radians(heli.heading)) * 1.0, self.world.ground(p.x, p.z) + 10.5,
+                 p.z + math.cos(math.radians(heli.heading)) * 1.0)
+        if phase == "flare" and t > 4.0:
+            r["phase"], r["since"] = "inbound", 0.0
+            set_visible(heli.root, True)
+            self.hud.say("A helicopter! They've seen your flare!", 3)
+        elif phase == "inbound":
+            dx, dy, dz = hover[0] - heli.x, hover[1] - heli.y, hover[2] - heli.z
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            speed = min(50.0, max(3.0, dist * 0.7))
+            if dist < 0.4:
+                r["phase"], r["since"] = "ladder", 0.0
+                set_visible(heli.ladder, True)
+                self.sfx.play("rustle", 0.8)
+                self.hud.say("They drop a rope ladder - you grab it and climb!", 3)
+            else:
+                heli.x += dx / dist * speed * dt
+                heli.y += dy / dist * speed * dt
+                heli.z += dz / dist * speed * dt
+                if math.hypot(dx, dz) > 8:
+                    heli.heading = math.degrees(math.atan2(dx, dz))
+                heli.tilt = clamp(speed / 45, 0, 1) * 10            # nose down while it races in
+        elif phase == "ladder":
+            heli.tilt *= max(0.0, 1 - dt * 3)
+            if since > 1.0:                              # up the ladder, hand over hand
+                climb = smooth_step(min(1.0, (since - 1.0) / 3.5))
+                bottom = heli.point(1.55, -8.0, 0.1)
+                top = heli.door()
+                p.x = bottom[0] + (top[0] - bottom[0]) * climb
+                p.y = self.world.ground(p.x, p.z) * (1 - climb) + (top[1] - 1.6) * climb
+                p.z = bottom[2] + (top[2] - bottom[2]) * climb
+                if int(since * 2.2) != int((since - dt) * 2.2):
+                    self.sfx.play("rustle", 0.4)
+                if climb >= 1.0:
+                    r["phase"], r["since"] = "away", 0.0
+                    set_visible(heli.ladder, False)
+                    self.hud.say("You're aboard! The desert falls away below you...", 4)
+        elif phase == "away":                            # off over the dunes, home
+            speed = min(32.0, 3 + since * 6)
+            a = math.radians(heli.heading)
+            heli.x += math.sin(a) * speed * dt
+            heli.z += math.cos(a) * speed * dt
+            heli.y += min(9.0, since * 3) * dt
+            heli.tilt = clamp(speed / 45, 0, 1) * 10
+            door = heli.door()
+            p.x, p.y, p.z = door[0], door[1] - 1.6, door[2]
+            self.hud.fade.color = color.rgba(1.0, 0.93, 0.8, clamp((since - 5.5) / 2.5, 0, 1))   # into the light
+            if since > 8.2:
+                self.win()
+                return
+        heli.place(dt)
+        # the camera: you watch the flare, then the helicopter, then look out of the door at the desert below
+        if phase in ("flare", "inbound") and t < 3.5:
+            target = Vec3(*r["fpos"])
+        elif phase == "away":
+            a = math.radians(heli.heading + 75)
+            target = Vec3(p.x + math.sin(a) * 40, p.y - 25, p.z + math.cos(a) * 40)
+        else:
+            target = Vec3(heli.x, heli.y + 2.0, heli.z)
+        self.watch(target, dt)
+        gap = math.hypot(heli.x - p.x, heli.z - p.z)
+        self.sfx.loop("rotor", 0.0 if phase == "flare" else clamp(1.15 - gap / 380, 0.05, 0.9))
+
+    def watch(self, target, dt):
+        """Turn your view smoothly towards a point (the cinematic camera of the rescue)."""
+        p = self.player
+        eye = Vec3(p.x, p.y + self.head.y, p.z)
+        dx, dy, dz = target.x - eye.x, target.y - eye.y, target.z - eye.z
+        yaw = math.degrees(math.atan2(dx, dz))
+        pitch = clamp(-math.degrees(math.atan2(dy, math.hypot(dx, dz) or 1e-3)), -80, 80)
+        turn = (yaw - p.rotation_y + 180) % 360 - 180
+        ease = min(1.0, dt * 2.5)
+        p.rotation_y += turn * ease
+        self.head.rotation_x += (pitch - self.head.rotation_x) * ease
+
+    def win(self):
+        """You made it out of the desert alive."""
+        self.end_rescue()
+        if self.net is not None:                 # (co-op: you both flew out)
+            self.net.close()
+            self.net, self.net_role, self.partner = None, None, None
+            self.show_partner()
+        self.state = "won"
+        self.hud.fade.color = color.rgba(0, 0, 0, 0)
+        self.lock_mouse(False)
+        self.music.rock(False)
+        self.sfx.play("chime", 0.9)
+        record = ("Days survived:  %d        Time:  %s\n"
+                  "Enemies defeated:  %d        Blocks built:  %d        Fabrics:  %d"
+                  % (self.day, self.clock_text(), self.kills, len(self.blocks.cells), self.fabrics))
+        set_text(self.hud.won_record, record)
+        self.hud.show("won")
+
     def play_input(self, key):
-        if self.downed and key != "escape":      # (co-op) down in the sand: nothing to do but wait for help
+        if (self.downed or self.giving_up > 0) and key != "escape":     # (co-op: down, waiting for help)
             return
         if key == "h":                           # co-op: revive your downed partner
             self.revive_partner()
@@ -9408,6 +10407,8 @@ class Game(Entity):
                 self.pick_up_door()
             elif self.held() == "rifle":
                 self.aiming = True
+            elif self.held() == "bottle":
+                self.feed_pet()
         elif key == "right mouse up":
             self.aiming = False
         elif key == "middle mouse down":
@@ -9426,6 +10427,11 @@ class Game(Entity):
                 self.vy = 6.0 if self.riding.kind == "camel" else 11.5
                 if self.riding.kind in BIKES:      # tuned springs launch a bike higher still
                     self.vy *= math.sqrt(1.0 + 0.3 * self.riding.tune["springs"])   # +30% height per level
+        elif key == "g":
+            if self.has_flare:
+                self.fire_flare()
+            else:
+                self.hud.say("No rescue flare yet - survive until day %d and you'll find one." % FLARE_DAY, 2.5)
         elif key == "b":
             self.claim_bike()
             self.grounded = False
@@ -9603,7 +10609,7 @@ class Game(Entity):
                 spray = Vec3(dx / d, 0.3, dz / d).normalized()
                 self.particles.blood(enemy.centre(), spray, 14, 5)
                 self.sfx.play("hit", 0.9)
-                camera.shake(duration=0.15, magnitude=0.5)
+                self.view_shake(0.15, 0.5)
                 bike.speed *= 0.6 if enemy.boss or enemy.kind in ("beetle", "giant") else 0.85
                 self.hit_enemy(enemy, hit, Vec3(dx / d, 0, dz / d))
 
@@ -10012,7 +11018,7 @@ class Game(Entity):
         self.view.kick(weapon["kick"])
         self.sfx.play(item, 1.0)
         self.net_send({"t": "shot", "gun": item})           # your partner hears it from where you stand
-        camera.shake(duration=0.1, magnitude=0.12 * weapon["kick"])
+        self.view_shake(0.1, 0.12 * weapon["kick"])
         origin = camera.world_position
         aim = camera.forward.normalized()
         muzzle = self.view.muzzle_world() + aim * 0.6       # let the smoke start just past the barrel
@@ -10256,6 +11262,8 @@ class Game(Entity):
 
     def frame(self):
         dt = min(CLOCK.getDt(), 0.05)
+        if SETTINGS["fps"]:
+            self.show_performance(CLOCK.getDt())
         self.music.tick(dt)
         self.update_torch(dt)
         self.animate_world(dt)
@@ -10263,13 +11271,20 @@ class Game(Entity):
         if self.quiet_clock <= 0:
             self.quiet_clock = 2.0
             quiet_entities()
-        if self.state in ("title", "dead"):
+        if self.state in ("title", "dead", "won"):
             self.hud.animate_menu(dt, window.aspect_ratio)
+        world_shown = self.state != "title"      # the menus hide the game: it isn't drawn until you set out
+        if world_shown != self.world_shown:
+            self.world_shown = world_shown
+            self.app.camNode.setActive(world_shown)
         if self.state == "title":
             self.player.rotation_y += dt * 3
             self.world.stream(self.player.x, self.player.z, 0, slice_time=0.006)   # fill in the far ground
             if self.lobby_mode is not None:
                 self.lobby_tick()
+            return
+        if self.state == "rescue":               # the helicopter is coming: a little film plays
+            self.rescue_tick(dt)
             return
         if self.state == "pause" and self.net is not None:
             self.net_tick(dt)                    # (co-op: keep the link alive while one of you is paused)
@@ -10284,6 +11299,8 @@ class Game(Entity):
         yaw = self.player.rotation_y
         if self.downed:                          # (co-op) lying in the sand until your partner revives you
             self.down_tick(dt)
+        elif self.giving_up > 0:                 # sinking into the sand (DIE on the Esc menu)
+            self.give_up_tick(dt)
         else:
             self.move(dt)
             self.check_edge()
@@ -10300,6 +11317,7 @@ class Game(Entity):
                          self.riding is not None)
         self.survival(dt)
         self.mirage_tick(dt)
+        self.flare_check()
         self.weather(dt)
         if not guest:                            # (a co-op guest gets its storms and creatures from the host)
             self.hazards(dt)
@@ -10319,6 +11337,7 @@ class Game(Entity):
         self.market_life(dt)
         self.buddy_life(dt)
         self.camel_life(dt)
+        self.pet_life(dt)
         self.ground_shadows()
         if not guest:
             self.gang_clock(dt)
@@ -10680,9 +11699,10 @@ class Game(Entity):
         if self.mouse_skip > 0:
             self.mouse_skip -= 1
         else:       # only real movement since last frame turns the view - never a leftover offset
-            sens = MOUSE_SENS * self.fov / 78
+            sens = MOUSE_SENS * SETTINGS["mouse"] * self.fov / 78
+            flip = -1 if SETTINGS["invert"] else 1
             self.player.rotation_y += (x - self.last_pointer[0]) * sens
-            self.head.rotation_x = clamp(self.head.rotation_x + (y - self.last_pointer[1]) * sens, -85, 85)
+            self.head.rotation_x = clamp(self.head.rotation_x + (y - self.last_pointer[1]) * sens * flip, -85, 85)
         cx, cy = win.getXSize() // 2, win.getYSize() // 2
         self.last_pointer = (cx, cy) if win.movePointer(0, cx, cy) else (x, y)
 
@@ -10790,7 +11810,8 @@ class Game(Entity):
             return
         bob = self.elapsed * (13 if self.sprinting else 9)
         self.land_dip = max(0.0, self.land_dip - dt * 1.6)
-        self.head.y = (1.75 - 0.7 * self.crouch + (math.sin(bob) * 0.07 if walking and self.grounded else 0)
+        self.head.y = (1.75 - 0.7 * self.crouch
+                       + (math.sin(bob) * 0.07 if walking and self.grounded and SETTINGS["bob"] else 0)
                        - self.land_dip)
         if walking and self.grounded:                    # a footstep each time the bob reaches its low point
             steps = int((bob + math.pi / 2) / math.pi)
@@ -10893,7 +11914,7 @@ class Game(Entity):
         self.death_cause = cause
         self.hurt_flash = 0.5
         self.sfx.play("hurt", 0.8)
-        camera.shake(duration=0.2, magnitude=0.6)
+        self.view_shake(0.2, 0.6)
         if self.health <= 0:
             self.die()
 
@@ -11531,7 +12552,7 @@ class Game(Entity):
                 enemy.pose()
                 set_visible(enemy, True)
                 self.sfx.play("roar", 1.0)
-                camera.shake(duration=0.6, magnitude=1.5)
+                self.view_shake(0.6, 1.5)
                 self.particles.dust(Vec3(sx, enemy.y, sz), 30)
         else:                                                 # mid-leap
             enemy.arc_t += dt / 2.4
@@ -12017,6 +13038,10 @@ class Game(Entity):
     def update_hud(self, dt):
         hud = self.hud
         hud.bars["water"].scale_x = 0.35 * self.water / 100
+        hud.flare_note.enabled = self.has_flare
+        if self.has_flare:                       # the flare note glows like an ember
+            glow = 0.5 + 0.5 * math.sin(self.elapsed * 4)
+            hud.flare_note.color = color.rgb32(255, int(100 + 60 * glow), int(70 + 50 * glow))
         hud.bars["health"].scale_x = 0.35 * max(0.0, self.health) / 100
         hud.bars["sunburn"].scale_x = max(0.001, 0.35 * self.sunburn / 100)
         heat = max(0.0, (35 - self.water) / 35, (self.sunburn - 45) / 55)
@@ -12041,7 +13066,8 @@ class Game(Entity):
         extra = {"door": "x%d" % self.door_count, "bed": "x%d" % self.bed_count}    # inventory only
         if self.sleep_fade > 0:                  # waking up: the screen fades in from black
             self.sleep_fade = max(0.0, self.sleep_fade - dt)
-        hud.fade.color = color.rgba(0, 0, 0, min(1.0, self.sleep_fade / 2))
+        sinking = 0.85 * (1 - self.giving_up / GIVE_UP_TIME) if self.giving_up > 0 else 0.0   # (DIE: going dark)
+        hud.fade.color = color.rgba(0, 0, 0, max(sinking, min(1.0, self.sleep_fade / 2)))
         for text, value in zip(hud.counts, counts):
             set_text(text, value)
         icon = self.textures.icons["blocks" if self.build == "block" else self.build]
