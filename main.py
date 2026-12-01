@@ -17,7 +17,7 @@ Hotbar (keys 1-6 or the mouse wheel)
   6 Wooden doors       left click: place      right click: pick up
 
 Other controls
-  W A S D - walk     Mouse - look     Shift - sprint     Space - jump
+  W A S D - walk     Mouse - look     Shift - sprint     Space - jump     Ctrl (hold) - crouch
   E - open / close a door             F11 - fullscreen / window     Esc - pause
 
 The game needs the Ursina 3D engine and Pillow. If they're missing they are
@@ -117,6 +117,7 @@ FOG_END = 215.0             # ...and the fog hides the edge
 SHOW_DIST = FOG_END + CHUNK * 0.72   # a chunk whose centre is further than this is wholly inside the fog
 LIMIT = WORLD_HALF - 45     # how far the player may roam
 GRID = 8.0                  # collision grid cell size
+SUNBURN_RATE = 1.1          # sunburn per second in the full midday sun (bad burns start hurting at 60)
 FLAT_CELL = 128.0
 BLOCK = 1.0                 # building block size (1 m cubes)
 BLOCK_HP = 4.0
@@ -930,6 +931,30 @@ class Relay:
         for link in self.links:
             link.close()
         self.alive = False
+
+
+def mirage_model(parent) -> NodePath:
+    """A false oasis: a pale shimmering pool with palms, see-through, that a parched or sunburnt traveller sees
+    far off in the heat (Game.mirage_tick moves it, fades it and makes it waver)."""
+    rnd = random.Random(7)
+    mb = MeshBuilder()
+    mb.add(cylinder_data(32, 20.0, 20.0, 0.15), (0.55, 0.8, 0.98, 1.0), offset=(0, 1.2, 0))    # the cool water
+    mb.add(cylinder_data(32, 14.0, 14.0, 0.2), (0.85, 0.95, 1.0, 1.0), offset=(0, 1.22, 0))    # sky glinting on it
+    for k in range(4):
+        a = k * math.pi / 2 + rnd.uniform(-0.4, 0.4)
+        x, z = math.cos(a) * 21, math.sin(a) * 21
+        lean, yaw = rnd.uniform(0.15, 0.4), rnd.uniform(0, 2 * math.pi)
+        top = (x + math.sin(lean) * math.cos(yaw) * 8, 8.5, z + math.sin(lean) * math.sin(yaw) * 8)
+        mb.tube((x, -0.3, z), top, 0.4, 0.3, (0.72, 0.68, 0.66))                  # washed pale by the haze
+        for j in range(8):
+            b = 2 * math.pi * j / 8
+            tip = (top[0] + math.cos(b) * 4, top[1] - 1.4, top[2] + math.sin(b) * 4)
+            mb.slab(top, tip, 0.9, 0.08, (0.6, 0.76, 0.7))
+    node = alpha_blend(glowing(mb.node(parent), fog=True))
+    node.setDepthWrite(False)
+    node.setBin("transparent", 5)
+    set_visible(node, False)
+    return node
 
 
 def held_items(body):
@@ -7380,8 +7405,8 @@ class Hud:
         for k, line in enumerate(story):
             Text(parent=root, text=line, origin=(0, 0), position=(-0.41, -0.29 - k * 0.036), scale=0.95,
                  color=color.rgb32(255, 236, 205), z=0.05)
-        guide = ("WASD move  -  Shift sprint  -  Space jump  -  1-6 hotbar  -  E inventory  -  F use / ride / trade  "
-                 "-  B claim bike  -  R reload  -  L flashlight  -  M / N music",)
+        guide = ("WASD move  -  Shift sprint  -  Ctrl crouch  -  Space jump  -  1-6 hotbar  -  E inventory  "
+                 "-  F use / ride / trade  -  B claim bike  -  R reload  -  L flashlight  -  M / N music",)
         for k, line in enumerate(guide):
             Text(parent=root, text=line, origin=(0, 0), position=(0, -0.475 - k * 0.03), scale=0.75,
                  color=color.rgb32(225, 200, 160), z=0.05)
@@ -7834,6 +7859,11 @@ class Game(Entity):
         self.vy = 0.0
         self.grounded = True
         self.sprinting = False
+        self.crouch = 0.0                   # 0 standing .. 1 crouched (hold Ctrl): slower, quieter, harder to spot
+        self.mirage = mirage_model(self.fx_root)     # a false oasis shimmering far off when you're parched or burnt
+        self.mirage_on = False
+        self.mirage_alpha = 0.0
+        self.mirage_clock = 20.0
         self.sheltered = False
         self.roofed = False
         self.indoors = False
@@ -7968,6 +7998,9 @@ class Game(Entity):
     def reset_run(self):
         self.water, self.health, self.regen = 100.0, 100.0, 0.0
         self.sunburn, self.burn_warned, self.indoor_dark = 0.0, False, 0.0
+        self.crouch, self.mirage_on, self.mirage_alpha, self.mirage_clock = 0.0, False, 0.0, 20.0
+        set_visible(self.mirage, False)
+        camera.rotation_z = 0
         self.day_time, self.day = 0.3, 1
         for dart in self.darts:
             dart[0].removeNode()
@@ -8450,7 +8483,7 @@ class Game(Entity):
             me = {"t": "me", "x": round(p.x, 2), "y": round(p.y, 2), "z": round(p.z, 2),
                   "yaw": round(p.rotation_y, 1), "land": self.world.biome, "safe": self.safe,
                   "ride": self.riding.kind if self.riding is not None else "", "look": self.picks["outfit"],
-                  "down": self.downed, "hold": self.held()}
+                  "down": self.downed, "hold": self.held(), "crouch": round(self.crouch, 1)}
             if self.net_role == "host":
                 me["time"], me["day"] = round(self.day_time, 5), self.day
                 me["storm"] = self.storm.phase
@@ -8814,6 +8847,7 @@ class Game(Entity):
         body.animate_body(12 if moving else 0)
         if not riding:
             self.pose_partner(body, q.get("hold"))
+            body.scale_y += (1 - 0.32 * float(q.get("crouch", 0.0)) - body.scale_y) * follow    # hunkered down
         self.partner_tag.position = (body.x, body.y + (2.9 if riding else 2.3), body.z)
 
     def go_down(self):
@@ -10262,8 +10296,10 @@ class Game(Entity):
         self.view.sway(dt, pace * (1 - 0.8 * self.zoom), (self.player.rotation_y - yaw) / max(dt, 1e-3))
         p = self.player
         seat = self.riding.seat if self.riding is not None else 0.0       # higher up on a horse or camel
-        self.body.update(dt, (p.x, p.y + seat, p.z), p.rotation_y, pace if walking else 0.0, self.riding is not None)
+        self.body.update(dt, (p.x, p.y + seat - 0.7 * self.crouch, p.z), p.rotation_y, pace if walking else 0.0,
+                         self.riding is not None)
         self.survival(dt)
+        self.mirage_tick(dt)
         self.weather(dt)
         if not guest:                            # (a co-op guest gets its storms and creatures from the host)
             self.hazards(dt)
@@ -10664,15 +10700,20 @@ class Game(Entity):
         bike = self.riding
         if bike is not None:
             step = self.ride(dt)
-            walking, self.sprinting = False, False
+            walking, self.sprinting, self.crouch = False, False, 0.0
         else:
             fwd = Vec3(p.forward.x, 0, p.forward.z).normalized()
             right = Vec3(p.right.x, 0, p.right.z).normalized()
             step = fwd * (held_keys["w"] - held_keys["s"]) + right * (held_keys["d"] - held_keys["a"])
             walking = step.length() > 0
-            self.sprinting = bool(held_keys["shift"]) and walking and self.zoom < 0.3
+            want = 1.0 if self.ctrl_held() else 0.0
+            if want == 0 and self.crouch > 0.3 and self.solid_point(p.x, p.y + 1.95, p.z):
+                want = 1.0                       # no room to stand up under this roof
+            self.crouch += clamp(want - self.crouch, -dt * 6, dt * 6)
+            self.sprinting = bool(held_keys["shift"]) and walking and self.zoom < 0.3 and self.crouch < 0.5
             if walking:
-                step = step.normalized() * (11.0 if self.sprinting else 7.0 * (1 - 0.5 * self.zoom)) * dt
+                pace = 11.0 if self.sprinting else 7.0 * (1 - 0.5 * self.zoom) * (1 - 0.55 * self.crouch)
+                step = step.normalized() * pace * dt
                 if self.boost > 0:
                     step *= BOOST_SPEED
         body = 0.32 if bike is None else 0.45
@@ -10689,7 +10730,7 @@ class Game(Entity):
         self.push *= max(0.0, 1 - 1.5 * dt)
         nx, nz = w.push_out(p.x + step.x, p.z + step.z, 0.45 if bike is None else 0.6)
         for fx, fz in ((nx, nz), (nx, p.z), (p.x, nz), (p.x, p.z)):
-            if not self.blocked(fx, fz, feet, body, 1.85):
+            if not self.blocked(fx, fz, feet, body, 1.85 - 0.75 * self.crouch):
                 nx, nz = fx, fz
                 break
         if bike is not None:
@@ -10712,7 +10753,7 @@ class Game(Entity):
         p.z = clamp(nz, -LIMIT, LIMIT)
         ground = self.floor_at(p.x, p.z, feet, 0.3)
         self.vy -= 22 * dt
-        if self.vy > 0 and self.solid_point(p.x, p.y + 1.95, p.z):
+        if self.vy > 0 and self.solid_point(p.x, p.y + 1.95 - 0.75 * self.crouch, p.z):
             self.vy = 0.0                       # bumped your head on a roof
         p.y += self.vy * dt
         if p.y <= ground:
@@ -10749,12 +10790,14 @@ class Game(Entity):
             return
         bob = self.elapsed * (13 if self.sprinting else 9)
         self.land_dip = max(0.0, self.land_dip - dt * 1.6)
-        self.head.y = 1.75 + (math.sin(bob) * 0.07 if walking and self.grounded else 0) - self.land_dip
+        self.head.y = (1.75 - 0.7 * self.crouch + (math.sin(bob) * 0.07 if walking and self.grounded else 0)
+                       - self.land_dip)
         if walking and self.grounded:                    # a footstep each time the bob reaches its low point
             steps = int((bob + math.pi / 2) / math.pi)
             if steps != self.step_count:
                 self.step_count = steps
-                volume = (0.55 if self.sprinting else 0.38) * random.uniform(0.85, 1.0)
+                volume = ((0.55 if self.sprinting else 0.38) * (1 - 0.6 * self.crouch)     # creeping is quiet
+                          * random.uniform(0.85, 1.0))
                 self.sfx.play("step%d" % random.randrange(4), volume)
         self.bike_hint -= dt
         near = self.nearest_bike() if self.bike_hint <= 0 else None
@@ -10868,6 +10911,8 @@ class Game(Entity):
             self.show_partner()
         self.downed = False
         self.state = "dead"
+        camera.rotation_z = 0
+        set_visible(self.mirage, False)
         self.close_inventory()
         self.close_shop()
         self.lock_mouse(False)
@@ -10901,7 +10946,7 @@ class Game(Entity):
         in_sun = not self.roofed and self.sun_pos.y > 0.02 and self.shade_time <= 0     # a shade cloak keeps it off
         if in_sun:
             strength = self.sun_pos.y ** 0.7 * (1 - 0.7 * self.storm.strength)
-            self.sunburn = min(100.0, self.sunburn + strength * 0.6 * dt)
+            self.sunburn = min(100.0, self.sunburn + strength * SUNBURN_RATE * dt)
         else:
             self.sunburn = max(0.0, self.sunburn - (1.3 if self.daylight > 0.5 else 2.5) * dt)
         if self.sunburn > 50 and not self.burn_warned:
@@ -10912,6 +10957,42 @@ class Game(Entity):
         if self.sunburn > 60:
             self.health -= (self.sunburn - 60) / 40 * 2.2 * dt
             self.death_cause = "Burned to death by the desert sun"
+
+    def mirage_tick(self, dt):
+        """Parched or badly sunburnt in the daytime heat, you start seeing things: a cool oasis shimmering far
+        ahead that melts away as you get near - and the hot air makes your view sway."""
+        p = self.player
+        thirst = clamp((40 - self.water) / 40, 0, 1)
+        burn = clamp((self.sunburn - 40) / 45, 0, 1)
+        dazed = max(thirst, burn) if self.daylight > 0.4 and not self.roofed and self.state == "play" else 0.0
+        camera.rotation_z = math.sin(self.elapsed * 0.9) * 1.6 * dazed
+        self.mirage_clock -= dt
+        target = 0.0
+        if self.mirage_on:
+            mx, _, mz = self.mirage.getPos()
+            dist = math.hypot(mx - p.x, mz - p.z)
+            if dist < 35 or dist > 160 or dazed <= 0:
+                self.mirage_on = False
+                self.mirage_clock = random.uniform(15, 30)
+                if dist < 35 and self.hud.msg_time <= 0:
+                    self.hud.say("...the water was never there. Only a mirage.", 2.5)
+            else:
+                target = min(1.0, dazed * 1.6) * 0.55 * clamp((dist - 35) / 25, 0, 1)
+        elif dazed > 0.15 and self.mirage_clock <= 0:     # it appears out in the haze, ahead of you
+            a = math.radians(p.rotation_y + random.uniform(-30, 30))
+            d = random.uniform(80, 105)
+            x = clamp(p.x + math.sin(a) * d, -LIMIT + 20, LIMIT - 20)
+            z = clamp(p.z + math.cos(a) * d, -LIMIT + 20, LIMIT - 20)
+            self.mirage.setPos(x, self.world.ground(x, z) + 0.3, z)
+            self.mirage.setH(random.uniform(0, 360))
+            self.mirage_on = True
+        if self.mirage_on or self.mirage_alpha > 0:
+            self.mirage_alpha += clamp(target - self.mirage_alpha, -dt * 0.8, dt * 0.5)
+            shown = self.mirage_alpha > 0.01
+            set_visible(self.mirage, shown)
+            if shown:                                     # it wavers in the rising heat
+                self.mirage.setColorScale(1, 1, 1, self.mirage_alpha * (0.8 + 0.2 * math.sin(self.elapsed * 7)))
+                self.mirage.setSz(1 + 0.12 * math.sin(self.elapsed * 4.3))
 
     def weather(self, dt):
         self.storm.update(dt, self.hud.say)
@@ -11500,12 +11581,22 @@ class Game(Entity):
                 return True
         return False
 
+    def target_crouch(self):
+        """How crouched the one this creature is after is (you, or your co-op partner when it hunts them)."""
+        if self.proxy:
+            return float((self.partner or {}).get("crouch", 0.0))
+        return self.crouch
+
+    @staticmethod
+    def ctrl_held():
+        return bool(held_keys["control"] or held_keys["left control"] or held_keys["right control"])
+
     def senses(self, enemy, dist):
         """Enemies only notice you up close (and not through a wall); they lose you when you get far away."""
         if enemy.aware:
             if dist > enemy.sense * LOSE_TRACK and not enemy.raiding:     # a raiding gang never gives up
                 enemy.aware = False
-        elif dist < enemy.sense and (dist < 6 or not self.wall_between(enemy)):
+        elif dist < enemy.sense * (1 - 0.45 * self.target_crouch()) and (dist < 6 or not self.wall_between(enemy)):
             enemy.aware = True
             self.alert(enemy, dist)
         return enemy.aware
